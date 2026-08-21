@@ -292,11 +292,17 @@ void NutServerComponent::process_command(NutClient &client, const std::string &c
   std::string args = (space_pos != std::string::npos) ? 
                       command.substr(space_pos + 1) : "";
   
-  // Debug: Log all received commands
-  ESP_LOGD(TAG, "Received command: '%s' args: '%s'", cmd.c_str(), args.c_str());
-  
   // Convert command to uppercase for comparison
   std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // Debug: Log all received commands. PASSWORD carries the client's credential in
+  // args -- never log it, not even at DEBUG. handle_password() already avoids logging
+  // it, but this line runs before dispatch and would leak it regardless.
+  if (cmd == "PASSWORD") {
+    ESP_LOGD(TAG, "Received command: 'PASSWORD' args: '<redacted>'");
+  } else {
+    ESP_LOGD(TAG, "Received command: '%s' args: '%s'", cmd.c_str(), args.c_str());
+  }
   
   // Commands that don't require authentication
   if (cmd == "HELP") {
