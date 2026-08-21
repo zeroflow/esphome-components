@@ -2,7 +2,10 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import sensor
 from esphome.const import (
+    CONF_ACCURACY_DECIMALS,
+    CONF_DEVICE_CLASS,
     CONF_TYPE,
+    CONF_UNIT_OF_MEASUREMENT,
     DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_VOLTAGE,
     DEVICE_CLASS_POWER_FACTOR,
@@ -133,14 +136,34 @@ SENSOR_TYPES = {
 }
 
 
-CONFIG_SCHEMA = sensor.sensor_schema(
-    UpsHidSensor,
-    accuracy_decimals=1,
-).extend(
-    {
-        cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
-        cv.Required(CONF_TYPE): cv.one_of(*SENSOR_TYPES, lower=True),
-    }
+def _apply_type_defaults(config):
+    """Fill unit/device_class/accuracy from SENSOR_TYPES unless the user set them.
+
+    ESPHome removed the runtime setters set_unit_of_measurement()/set_device_class()
+    from sensor::Sensor; entity metadata is applied at code generation time from the
+    validated config. The defaults therefore have to land in the config, not in a
+    cg.add() call.
+    """
+    type_defaults = SENSOR_TYPES.get(config[CONF_TYPE], {})
+
+    if CONF_UNIT_OF_MEASUREMENT not in config and "unit" in type_defaults:
+        config[CONF_UNIT_OF_MEASUREMENT] = type_defaults["unit"]
+    if CONF_DEVICE_CLASS not in config and "device_class" in type_defaults:
+        config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
+    if CONF_ACCURACY_DECIMALS not in config:
+        config[CONF_ACCURACY_DECIMALS] = type_defaults.get("accuracy_decimals", 1)
+
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    sensor.sensor_schema(UpsHidSensor).extend(
+        {
+            cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
+            cv.Required(CONF_TYPE): cv.one_of(*SENSOR_TYPES, lower=True),
+        }
+    ),
+    _apply_type_defaults,
 )
 
 
@@ -152,17 +175,3 @@ async def to_code(config):
     sensor_type = config[CONF_TYPE]
     cg.add(var.set_sensor_type(sensor_type))
     cg.add(parent.register_sensor(var, sensor_type))
-
-    # Apply sensor type specific configuration
-    if sensor_type in SENSOR_TYPES:
-        sensor_config = SENSOR_TYPES[sensor_type]
-
-        # Override config with sensor type defaults if not specified
-        if "unit_of_measurement" not in config and "unit" in sensor_config:
-            cg.add(var.set_unit_of_measurement(sensor_config["unit"]))
-
-        if "device_class" not in config and "device_class" in sensor_config:
-            cg.add(var.set_device_class(sensor_config["device_class"]))
-
-        if "accuracy_decimals" not in config and "accuracy_decimals" in sensor_config:
-            cg.add(var.set_accuracy_decimals(sensor_config["accuracy_decimals"]))
