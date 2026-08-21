@@ -57,6 +57,7 @@ class EatonProtocol : public UpsProtocolBase {
   static const uint8_t DELAY_SHUTDOWN_REPORT_ID = 0x09;          // Delay before shutdown
   static const uint8_t DELAY_START_REPORT_ID = 0x0a;             // Delay before startup
   static const uint8_t BATTERY_STATIC_CAPACITY_REPORT_ID = 0x0c; // Battery design capacity etc.
+  static const uint8_t CONFIG_FREQUENCY_REPORT_ID = 0x0d;        // UPS.Flow.ConfigFrequency (Nennfrequenz)
   static const uint8_t OUTPUT_VOLTAGE_REPORT_ID = 0x0e;          // Output voltage
   static const uint8_t DEVICE_INFORMATION_REPORT_ID = 0x10;      // General device information
   static const uint8_t CONFIG_VOLTAGE_REPORT_ID = 0x12;          // Output voltage nominal
@@ -173,6 +174,7 @@ class EatonProtocol : public UpsProtocolBase {
   void parse_output_voltage_report(const HidReport &report, UpsData &data);
   void parse_device_information_report(const HidReport &repor, UpsData &data);
   void parse_config_voltage_report(const HidReport &report, UpsData &data);
+  void parse_config_frequency_report(const HidReport &report, UpsData &data);
   void parse_input_transfer_high_report(const HidReport &report, UpsData &data);
   void parse_input_transfer_low_report(const HidReport &report, UpsData &data);
   void parse_beeper_status_report(const HidReport &report, UpsData &data);
@@ -188,7 +190,6 @@ class EatonProtocol : public UpsProtocolBase {
 
   // Frequency reading methods
   void read_frequency_data(UpsData &data);
-  float parse_frequency_from_report(const HidReport &report);
 };
 
 }  // namespace ups_hid

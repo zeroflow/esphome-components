@@ -1170,93 +1170,28 @@ void EatonProtocol::parse_test_result_report(const HidReport &report, UpsData &d
 }
 */
 void EatonProtocol::read_frequency_data(UpsData &data) {
-  // Initialize frequency to NaN
-  data.power.frequency = NAN;
+  // Initialize to NaN
+  data.power.output_frequency_nominal = NAN;
 
-  // Try to read frequency from various HID report IDs
-  // Eaton devices may have frequency in input/output measurement reports
-
-  // Report IDs commonly used for frequency measurements:
-  const std::vector<uint8_t> frequency_report_ids = {
-    0x0d, // EATON
-  };
-
-  for (uint8_t report_id : frequency_report_ids) {
-    HidReport freq_report;
-    if (read_hid_report(report_id, freq_report)) {
-      float frequency_value = parse_frequency_from_report(freq_report);
-      if (!std::isnan(frequency_value)) {
-        data.power.frequency = frequency_value;
-        ESP_LOGD(EATON_TAG, "Found frequency %.1f Hz in report 0x%02X", frequency_value, report_id);
-        return;
-      }
-    }
+  HidReport config_frequency_report;
+  if (read_hid_report(CONFIG_FREQUENCY_REPORT_ID, config_frequency_report)) {
+    parse_config_frequency_report(config_frequency_report, data);
   }
-
-  ESP_LOGV(EATON_TAG, "Frequency data not available from any HID report");
 }
 
-float EatonProtocol::parse_frequency_from_report(const HidReport &report) {
-  if (report.data.size() < 2) {
-    return NAN;
+void EatonProtocol::parse_config_frequency_report(const HidReport &report, UpsData &data) {
+  if (report.data.size() < 4) {
+    ESP_LOGW(EATON_TAG, "Config frequency report too short: %zu bytes", report.data.size());
+    return;
   }
 
-if (report.data.size() >= 4) {
-    uint8_t freq_byte = report.data[3];
-    if (freq_byte >= FREQUENCY_MIN_VALID && freq_byte <= FREQUENCY_MAX_VALID) {
-      return static_cast<float>(freq_byte);
-    }
-  }
+  // Path: UPS.Flow.[4].ConfigFrequency, Type: Feature, ReportID: 0x0D, Byte 3
+  // Nominal frequency of the output flow, not a measured input frequency.
+  uint8_t freq_raw = report.data[3];
+  data.power.output_frequency_nominal = static_cast<float>(freq_raw);
 
-  // Try different byte positions and formats commonly used for frequency
-  // Eaton devices may use 0.1 Hz scaling (report 501 becomes 50.1 Hz)
-/*
-  // Method 1: Single byte at position 1 (common for simple frequency reports)
-  if (report.data.size() >= 2) {
-    uint8_t freq_byte = report.data[1];
-    if (freq_byte >= FREQUENCY_MIN_VALID && freq_byte <= FREQUENCY_MAX_VALID) {
-      return static_cast<float>(freq_byte);
-    }
-  }
-
-  // Method 2: 16-bit little-endian value at position 1-2
-  if (report.data.size() >= 3) {
-    uint16_t freq_word = report.data[1] | (report.data[2] << 8);
-    if (freq_word >= FREQUENCY_MIN_VALID && freq_word <= FREQUENCY_MAX_VALID) {
-      return static_cast<float>(freq_word);
-    }
-  }
-
-  // Method 3: 16-bit big-endian value at position 1-2
-  if (report.data.size() >= 3) {
-    uint16_t freq_word = (report.data[1] << 8) | report.data[2];
-    if (freq_word >= FREQUENCY_MIN_VALID && freq_word <= FREQUENCY_MAX_VALID) {
-      return static_cast<float>(freq_word);
-    }
-  }*/
-/*
-  // Method 4: Eaton-specific scaled frequency (0.1 factor)
-  // Some Eaton models report frequency * 10 (e.g., 500 for 50.0 Hz, 600 for 60.0 Hz)
-  if (report.data.size() >= 3) {
-    uint16_t freq_scaled = report.data[1] | (report.data[2] << 8);
-    float freq_value = static_cast<float>(freq_scaled) / 10.0f;
-    if (freq_value >= FREQUENCY_MIN_VALID && freq_value <= FREQUENCY_MAX_VALID) {
-      ESP_LOGD(EATON_TAG, "Applied Eaton 0.1x frequency scaling: %d -> %.1f Hz", freq_scaled, freq_value);
-      return freq_value;
-    }
-  }
-
-  // Method 5: Check for hundreds scaling (e.g., 5000 for 50.0 Hz)
-  if (report.data.size() >= 3) {
-    uint16_t freq_scaled = report.data[1] | (report.data[2] << 8);
-    float freq_value = static_cast<float>(freq_scaled) / 100.0f;
-    if (freq_value >= FREQUENCY_MIN_VALID && freq_value <= FREQUENCY_MAX_VALID) {
-      ESP_LOGD(EATON_TAG, "Applied Eaton 0.01x frequency scaling: %d -> %.1f Hz", freq_scaled, freq_value);
-      return freq_value;
-    }
-  }*/
-
-  return NAN;
+  ESP_LOGD(EATON_TAG, "Output frequency nominal: %.1fHz (raw: 0x%02X = %d)",
+           data.power.output_frequency_nominal, freq_raw, freq_raw);
 }
 /*
 void EatonProtocol::parse_manufacturing_date_report(const HidReport &report, UpsData &data) {

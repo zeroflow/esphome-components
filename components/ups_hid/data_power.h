@@ -18,6 +18,8 @@ struct PowerData {
   // Output power metrics
   float output_voltage{NAN};           // Current output voltage (V)
   float output_voltage_nominal{NAN};   // Nominal output voltage (V)
+  float output_frequency_nominal{NAN}; // Nominal frequency of the output flow (Hz); NOT a
+                                        // measured input frequency, see UPS.Flow.ConfigFrequency
   float load_percent{NAN};             // Current load percentage (0-100%)
   
   // Power ratings and capabilities

@@ -482,7 +482,8 @@ void NutServerComponent::handle_list_var(NutClient &client, const std::string &a
     "battery.runtime", "battery.runtime.low", "battery.type", "battery.mfr.date",
     "input.voltage", "input.voltage.nominal", "input.frequency", 
     "input.transfer.low", "input.transfer.high", "input.sensitivity",
-    "output.voltage", "output.voltage.nominal", 
+    "output.voltage", "output.voltage.nominal",
+    "output.frequency.nominal",
     "ups.load", "ups.realpower.nominal", "ups.power.nominal",
     "ups.beeper.status", "ups.delay.shutdown", "ups.delay.start"
   };
@@ -848,7 +849,11 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "output.voltage.nominal" && !std::isnan(ups_data.power.output_voltage_nominal)) {
       return format_nut_value(std::to_string(ups_data.power.output_voltage_nominal));
     }
-    
+    if (var_name == "output.frequency.nominal" &&
+        !std::isnan(ups_data.power.output_frequency_nominal)) {
+      return format_nut_value(std::to_string(ups_data.power.output_frequency_nominal));
+    }
+
     // Load and power variables
     if (var_name == "ups.load") {
       float load_percent = ups_hid_->get_load_percent();
