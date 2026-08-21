@@ -362,8 +362,8 @@ void UpsHidComponent::update_sensors() {
     
     if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {
       state = true;
-    } else if (type == binary_sensor_type::ON_BATTERY && ups_data_.power.input_voltage_valid()) {
-      state = false; // Opposite of online
+    } else if (type == binary_sensor_type::ON_BATTERY) {
+      state = !ups_data_.power.input_voltage_valid();
     } else if (type == binary_sensor_type::LOW_BATTERY) {
       state = ups_data_.battery.is_low();
     }
