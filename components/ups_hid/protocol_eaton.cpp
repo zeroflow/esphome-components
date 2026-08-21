@@ -365,7 +365,10 @@ void EatonProtocol::parse_device_information_report(const HidReport &report, Ups
 }
 
 void EatonProtocol::parse_battery_runtime_report(const HidReport &report, UpsData &data) {
-  if (report.data.size() < 5) {
+  // RunTimeToEmpty is 32 Bit ab Offset 8 laut Deskriptor, der Report ist damit
+  // 6 Byte lang (mit Report-ID). Bei nur 5 Byte fehlt das oberste Laufzeitbyte
+  // und der Wert wuerde still abgeschnitten, also muss die Pruefung 6 verlangen.
+  if (report.data.size() < 6) {
     ESP_LOGW(EATON_TAG, "Battery runtime report too short: %zu bytes", report.data.size());
     return;
   }
@@ -380,14 +383,12 @@ void EatonProtocol::parse_battery_runtime_report(const HidReport &report, UpsDat
 
   // RunTimeToEmpty is declared Size: 32 at offset 8, i.e. bytes 2..5. The
   // original mapping read only three bytes into a uint16_t, which silently
-  // truncated any runtime above 18 h. Read the full 32 bit when the report is
-  // long enough and fall back to the shorter form otherwise.
+  // truncated any runtime above 18 h. The guard above now guarantees all four
+  // bytes are present, so read them unconditionally.
   uint32_t runtime_seconds = static_cast<uint32_t>(report.data[2]) |
                              (static_cast<uint32_t>(report.data[3]) << 8) |
-                             (static_cast<uint32_t>(report.data[4]) << 16);
-  if (report.data.size() >= 6) {
-    runtime_seconds |= static_cast<uint32_t>(report.data[5]) << 24;
-  }
+                             (static_cast<uint32_t>(report.data[4]) << 16) |
+                             (static_cast<uint32_t>(report.data[5]) << 24);
 
   // Clamp battery to 100% like NUT does
   data.battery.level = static_cast<float>(battery_percentage > battery::MAX_LEVEL_PERCENT ? battery::MAX_LEVEL_PERCENT : battery_percentage);
@@ -405,7 +406,10 @@ void EatonProtocol::parse_battery_runtime_report(const HidReport &report, UpsDat
 }
 
 void EatonProtocol::parse_present_status_report(const HidReport &report, UpsData &data) {
-  if (report.data.size() < 3) {
+  // Report 0x01 fuehrt laut Deskriptor 3 Nutzbytes: 8 Statusbits, Overload,
+  // ShutdownImminent. Mit Report-ID sind das 4 Byte -- data[3] wird gelesen,
+  // also muss die Pruefung 4 verlangen.
+  if (report.data.size() < 4) {
     ESP_LOGW(EATON_TAG, "Present status report too short: %zu bytes", report.data.size());
     return;
   }
