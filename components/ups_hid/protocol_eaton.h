@@ -27,6 +27,10 @@ class EatonProtocol : public UpsProtocolBase {
   // Low capacity limit setting methods (should be declared in base method)
   bool set_remaining_capacity_limit(uint8_t percent);
 
+  // NUT battery.charge.low. Maps onto the Eaton specific
+  // UPS.PowerSummary.RemainingCapacityLimitSetting (report 0x22).
+  bool set_battery_charge_low(int percent) override;
+
   /*
   // UPS and battery test methods
   bool start_battery_test_quick() override;

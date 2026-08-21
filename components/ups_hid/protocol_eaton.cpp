@@ -649,6 +649,14 @@ void EatonProtocol::parse_beeper_status_report(const HidReport &report, UpsData 
            data.config.beeper_status.c_str(), beeper_raw, beeper_raw);
 }
 
+bool EatonProtocol::set_battery_charge_low(int percent) {
+  if (percent < 0 || percent > 100) {
+    ESP_LOGW(EATON_TAG, "Battery charge low threshold %d out of range (0-100)", percent);
+    return false;
+  }
+  return set_remaining_capacity_limit(static_cast<uint8_t>(percent));
+}
+
 bool EatonProtocol::set_remaining_capacity_limit(uint8_t percent) {
   if (percent > 100) {
     ESP_LOGW(EATON_TAG, "Invalid percentage %d for remaining capacity limit", percent);

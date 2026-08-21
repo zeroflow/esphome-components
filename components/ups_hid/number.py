@@ -4,40 +4,119 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import number
 from esphome.const import (
-    CONF_ID,
+    CONF_DEVICE_CLASS,
+    CONF_TYPE,
+    CONF_UNIT_OF_MEASUREMENT,
+    DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_DURATION,
-    UNIT_SECOND,
     ENTITY_CATEGORY_CONFIG,
+    UNIT_PERCENT,
+    UNIT_SECOND,
 )
 from . import ups_hid_ns, UpsHidComponent, CONF_UPS_HID_ID
 
 DEPENDENCIES = ["ups_hid"]
 
-UpsDelayNumber = ups_hid_ns.class_("UpsDelayNumber", number.Number, cg.Component)
+UpsControlNumber = ups_hid_ns.class_("UpsControlNumber", number.Number, cg.Component)
 
 CONF_DELAY_TYPE = "delay_type"
 
-DelayType = ups_hid_ns.enum("DelayType")
-DELAY_TYPES = {
-    "shutdown": DelayType.DELAY_SHUTDOWN,
-    "start": DelayType.DELAY_START,
-    "reboot": DelayType.DELAY_REBOOT,
+NumberType = ups_hid_ns.enum("NumberType")
+
+# Per-type entity metadata and range. These are defaults only; anything the user
+# sets in YAML wins. They must NOT be schema defaults - a schema default makes the
+# key always present, so the per-type value could never apply.
+NUMBER_TYPES = {
+    "shutdown": {
+        "enum": NumberType.NUMBER_DELAY_SHUTDOWN,
+        "unit": UNIT_SECOND,
+        "device_class": DEVICE_CLASS_DURATION,
+        "min_value": 0,
+        "max_value": 600,
+        "step": 10,
+    },
+    "start": {
+        "enum": NumberType.NUMBER_DELAY_START,
+        "unit": UNIT_SECOND,
+        "device_class": DEVICE_CLASS_DURATION,
+        "min_value": 0,
+        "max_value": 600,
+        "step": 10,
+    },
+    "reboot": {
+        "enum": NumberType.NUMBER_DELAY_REBOOT,
+        "unit": UNIT_SECOND,
+        "device_class": DEVICE_CLASS_DURATION,
+        "min_value": 0,
+        "max_value": 600,
+        "step": 10,
+    },
+    "battery_charge_low": {
+        "enum": NumberType.NUMBER_BATTERY_CHARGE_LOW,
+        "unit": UNIT_PERCENT,
+        "device_class": DEVICE_CLASS_BATTERY,
+        "min_value": 0,
+        "max_value": 100,
+        "step": 1,
+    },
 }
 
-CONFIG_SCHEMA = number.number_schema(
-    UpsDelayNumber,
-    unit_of_measurement=UNIT_SECOND,
-    device_class=DEVICE_CLASS_DURATION,
-    entity_category=ENTITY_CATEGORY_CONFIG,
-).extend(
-    {
-        cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
-        cv.Required(CONF_DELAY_TYPE): cv.enum(DELAY_TYPES, lower=True),
-        cv.Optional("min_value", default=0): cv.float_range(min=0, max=3600),
-        cv.Optional("max_value", default=600): cv.float_range(min=0, max=7200),
-        cv.Optional("step", default=10): cv.positive_float,
-    }
+# The delay types keep their old spelling so existing configurations that use
+# `delay_type:` keep working; `type:` is the general key.
+DELAY_TYPE_NAMES = ("shutdown", "start", "reboot")
+
+
+def _resolve_type(config):
+    """Accept either `type:` or the older `delay_type:`, but not both."""
+    has_type = CONF_TYPE in config
+    has_delay_type = CONF_DELAY_TYPE in config
+
+    if has_type and has_delay_type:
+        raise cv.Invalid(
+            f"Use either '{CONF_TYPE}' or '{CONF_DELAY_TYPE}', not both"
+        )
+    if not has_type and not has_delay_type:
+        raise cv.Invalid(f"'{CONF_TYPE}' is required")
+
+    if has_delay_type:
+        config[CONF_TYPE] = config.pop(CONF_DELAY_TYPE)
+
+    return config
+
+
+def _apply_type_defaults(config):
+    """Fill unit, device class and range from NUMBER_TYPES unless the user set them."""
+    type_defaults = NUMBER_TYPES[config[CONF_TYPE]]
+
+    if CONF_UNIT_OF_MEASUREMENT not in config:
+        config[CONF_UNIT_OF_MEASUREMENT] = type_defaults["unit"]
+    if CONF_DEVICE_CLASS not in config:
+        config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
+    for key in ("min_value", "max_value", "step"):
+        if key not in config:
+            config[key] = type_defaults[key]
+
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    number.number_schema(
+        UpsControlNumber,
+        entity_category=ENTITY_CATEGORY_CONFIG,
+    ).extend(
+        {
+            cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
+            cv.Optional(CONF_TYPE): cv.one_of(*NUMBER_TYPES, lower=True),
+            cv.Optional(CONF_DELAY_TYPE): cv.one_of(*DELAY_TYPE_NAMES, lower=True),
+            cv.Optional("min_value"): cv.float_range(min=0, max=7200),
+            cv.Optional("max_value"): cv.float_range(min=0, max=7200),
+            cv.Optional("step"): cv.positive_float,
+        }
+    ),
+    _resolve_type,
+    _apply_type_defaults,
 )
+
 
 async def to_code(config):
     var = await number.new_number(
@@ -46,8 +125,8 @@ async def to_code(config):
         max_value=config["max_value"],
         step=config["step"],
     )
-    
+
     ups_hid = await cg.get_variable(config[CONF_UPS_HID_ID])
     cg.add(var.set_parent(ups_hid))
-    cg.add(var.set_delay_type(config[CONF_DELAY_TYPE]))
-    cg.add(ups_hid.register_delay_number(var))
+    cg.add(var.set_number_type(NUMBER_TYPES[config[CONF_TYPE]]["enum"]))
+    cg.add(ups_hid.register_control_number(var))

@@ -11,6 +11,9 @@
 #include "protocol_eaton.h"
  
 #include "protocol_generic.h"
+#ifdef USE_NUMBER
+#include "control_number.h"
+#endif
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
 #include <functional>
@@ -321,6 +324,10 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.power.input_transfer_low;
     } else if (type == sensor_type::INPUT_TRANSFER_HIGH && !std::isnan(ups_data_.power.input_transfer_high)) {
       value = ups_data_.power.input_transfer_high;
+    } else if (type == sensor_type::BATTERY_CHARGE_LOW && !std::isnan(ups_data_.battery.charge_low)) {
+      // sensor.py has always offered this type, but update_sensors() had no
+      // branch for it, so the entity never left "NA".
+      value = ups_data_.battery.charge_low;
     } else if (type == sensor_type::BATTERY_RUNTIME_LOW && !std::isnan(ups_data_.battery.runtime_low)) {
       value = ups_data_.battery.runtime_low;
     } else if (type == sensor_type::UPS_REALPOWER_NOMINAL && !std::isnan(ups_data_.power.realpower_nominal)) {
@@ -409,15 +416,30 @@ void UpsHidComponent::update_sensors() {
   }
 #endif
   
-  // Update delay number components
-  for (auto* delay_number : delay_numbers_) {
-    if (delay_number != nullptr) {
-      // Determine which delay value to use based on the delay type
-      // This will be handled by the number component itself
-      // We just need to trigger an update with the current config values
-      // The number component will query the appropriate value
+  // Update control number components. This loop used to be empty, so the
+  // entities never showed the value the device actually holds - only whatever
+  // the user last wrote.
+#ifdef USE_NUMBER
+  for (auto* control_number : control_numbers_) {
+    if (control_number == nullptr) {
+      continue;
+    }
+    switch (control_number->get_number_type()) {
+      case NUMBER_DELAY_SHUTDOWN:
+        control_number->update_value(ups_data_.config.delay_shutdown);
+        break;
+      case NUMBER_DELAY_START:
+        control_number->update_value(ups_data_.config.delay_start);
+        break;
+      case NUMBER_DELAY_REBOOT:
+        control_number->update_value(ups_data_.config.delay_reboot);
+        break;
+      case NUMBER_BATTERY_CHARGE_LOW:
+        control_number->update_value(ups_data_.battery.charge_low);
+        break;
     }
   }
+#endif
   
   // Log sensor counts (conditional on platform availability)
 #ifdef USE_SENSOR
@@ -462,8 +484,8 @@ void UpsHidComponent::register_text_sensor(text_sensor::TextSensor *sens, const 
 }
 #endif
 
-void UpsHidComponent::register_delay_number(UpsDelayNumber *number) {
-  delay_numbers_.push_back(number);
+void UpsHidComponent::register_control_number(UpsControlNumber *number) {
+  control_numbers_.push_back(number);
   ESP_LOGD(TAG, "Registered delay number component");
 }
 
@@ -548,6 +570,14 @@ bool UpsHidComponent::set_shutdown_delay(int seconds) {
     return false;
   }
   return active_protocol_->set_shutdown_delay(seconds);
+}
+
+bool UpsHidComponent::set_battery_charge_low(int percent) {
+  if (!active_protocol_) {
+    ESP_LOGW(TAG, "No active protocol for setting battery charge low threshold");
+    return false;
+  }
+  return active_protocol_->set_battery_charge_low(percent);
 }
 
 bool UpsHidComponent::set_start_delay(int seconds) {

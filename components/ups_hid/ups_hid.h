@@ -127,6 +127,7 @@ namespace esphome
       bool set_shutdown_delay(int seconds);
       bool set_start_delay(int seconds);
       bool set_reboot_delay(int seconds);
+      bool set_battery_charge_low(int percent);
       void request_delay_refresh() { /* No-op for now - could trigger update if needed */ }
 
       // Sensor registration methods (conditional on platform availability)
@@ -139,7 +140,7 @@ namespace esphome
 #ifdef USE_TEXT_SENSOR
       void register_text_sensor(text_sensor::TextSensor *sens, const std::string &type);
 #endif
-      void register_delay_number(class UpsDelayNumber *number);
+      void register_control_number(class UpsControlNumber *number);
       
       // Protocol access for button components
       UpsProtocolBase* get_active_protocol() const { return active_protocol_.get(); }
@@ -189,7 +190,7 @@ namespace esphome
 #ifdef USE_TEXT_SENSOR
       std::unordered_map<std::string, text_sensor::TextSensor *> text_sensors_;
 #endif
-      std::vector<class UpsDelayNumber *> delay_numbers_;
+      std::vector<class UpsControlNumber *> control_numbers_;
 
       // Core methods
       bool initialize_transport();
@@ -266,6 +267,10 @@ namespace esphome
       virtual bool set_shutdown_delay(int seconds) { return false; }
       virtual bool set_start_delay(int seconds) { return false; }
       virtual bool set_reboot_delay(int seconds) { return false; }
+
+      // Low battery threshold (NUT: battery.charge.low). Writes to the device,
+      // so it belongs behind an explicit control, never in read_data().
+      virtual bool set_battery_charge_low(int percent) { return false; }
 
     protected:
       UpsHidComponent *parent_;

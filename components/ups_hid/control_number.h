@@ -11,31 +11,34 @@
 namespace esphome {
 namespace ups_hid {
 
-enum DelayType {
-  DELAY_SHUTDOWN,
-  DELAY_START,
-  DELAY_REBOOT,
+enum NumberType {
+  NUMBER_DELAY_SHUTDOWN,
+  NUMBER_DELAY_START,
+  NUMBER_DELAY_REBOOT,
+  NUMBER_BATTERY_CHARGE_LOW,
 };
 
-class UpsDelayNumber : public number::Number, public Component {
+class UpsControlNumber : public number::Number, public Component {
  public:
   void setup() override;
   void dump_config() override;
   
   void set_parent(UpsHidComponent *parent) { this->parent_ = parent; }
-  void set_delay_type(DelayType type) { this->delay_type_ = type; }
+  void set_number_type(NumberType type) { this->number_type_ = type; }
   
   // Called when user changes the number value
   void control(float value) override;
   
   // Update the displayed value from UPS data
   void update_value(float value);
+
+  NumberType get_number_type() const;
   
  protected:
   UpsHidComponent *parent_{nullptr};
-  DelayType delay_type_;
-  
-  const char *delay_type_to_string() const;
+  NumberType number_type_;
+
+  const char *number_type_to_string() const;
 };
 
 }  // namespace ups_hid

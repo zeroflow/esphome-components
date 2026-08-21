@@ -8,18 +8,18 @@ namespace ups_hid {
 
 static const char *const TAG_NUMBER = "ups_hid.number";
 
-void UpsDelayNumber::setup() {
-  ESP_LOGD(TAG_NUMBER, "Setting up UPS delay number '%s' for %s", 
-           this->get_name().c_str(), this->delay_type_to_string());
+void UpsControlNumber::setup() {
+  ESP_LOGD(TAG_NUMBER, "Setting up UPS control number '%s' for %s",
+           this->get_name().c_str(), this->number_type_to_string());
 }
 
-void UpsDelayNumber::dump_config() {
-  LOG_NUMBER("", "UPS Delay Number", this);
-  ESP_LOGCONFIG(TAG_NUMBER, "  Type: %s", this->delay_type_to_string());
+void UpsControlNumber::dump_config() {
+  LOG_NUMBER("", "UPS Control Number", this);
+  ESP_LOGCONFIG(TAG_NUMBER, "  Type: %s", this->number_type_to_string());
 }
 
-void UpsDelayNumber::control(float value) {
-  ESP_LOGI(TAG_NUMBER, "Setting %s delay to %.0f seconds", this->delay_type_to_string(), value);
+void UpsControlNumber::control(float value) {
+  ESP_LOGI(TAG_NUMBER, "Setting %s to %.0f", this->number_type_to_string(), value);
   
   if (this->parent_ == nullptr) {
     ESP_LOGW(TAG_NUMBER, "Parent UPS HID component not set");
@@ -28,48 +28,55 @@ void UpsDelayNumber::control(float value) {
   
   // Call parent to set the delay value via USB HID
   bool success = false;
-  switch (this->delay_type_) {
-    case DELAY_SHUTDOWN:
+  switch (this->number_type_) {
+    case NUMBER_DELAY_SHUTDOWN:
       success = this->parent_->set_shutdown_delay(static_cast<int>(value));
       break;
-    case DELAY_START:
+    case NUMBER_DELAY_START:
       success = this->parent_->set_start_delay(static_cast<int>(value));
       break;
-    case DELAY_REBOOT:
+    case NUMBER_DELAY_REBOOT:
       success = this->parent_->set_reboot_delay(static_cast<int>(value));
       break;
+    case NUMBER_BATTERY_CHARGE_LOW:
+      success = this->parent_->set_battery_charge_low(static_cast<int>(value));
+      break;
   }
-  
+
   if (success) {
     // Update displayed value if write succeeded
     this->publish_state(value);
-    ESP_LOGI(TAG_NUMBER, "%s delay set successfully to %.0f seconds", 
-             this->delay_type_to_string(), value);
+    ESP_LOGI(TAG_NUMBER, "%s set successfully to %.0f",
+             this->number_type_to_string(), value);
   } else {
-    ESP_LOGW(TAG_NUMBER, "Failed to set %s delay", this->delay_type_to_string());
+    ESP_LOGW(TAG_NUMBER, "Failed to set %s", this->number_type_to_string());
     // Optionally refresh from device to show actual value
     this->parent_->request_delay_refresh();
   }
 }
 
-void UpsDelayNumber::update_value(float value) {
+void UpsControlNumber::update_value(float value) {
   if (!std::isnan(value) && this->state != value) {
     this->publish_state(value);
   }
 }
 
-const char *UpsDelayNumber::delay_type_to_string() const {
-  switch (this->delay_type_) {
-    case DELAY_SHUTDOWN:
-      return "shutdown";
-    case DELAY_START:
-      return "start";
-    case DELAY_REBOOT:
-      return "reboot";
+const char *UpsControlNumber::number_type_to_string() const {
+  switch (this->number_type_) {
+    case NUMBER_DELAY_SHUTDOWN:
+      return "shutdown delay";
+    case NUMBER_DELAY_START:
+      return "start delay";
+    case NUMBER_DELAY_REBOOT:
+      return "reboot delay";
+    case NUMBER_BATTERY_CHARGE_LOW:
+      return "battery charge low threshold";
     default:
       return "unknown";
   }
 }
+
+NumberType UpsControlNumber::get_number_type() const { return this->number_type_; }
 
 }  // namespace ups_hid
 }  // namespace esphome
