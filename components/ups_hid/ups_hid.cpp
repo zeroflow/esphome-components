@@ -243,6 +243,15 @@ bool UpsHidComponent::read_ups_data() {
   
   // Restore the detected protocol after reset
   ups_data_.device.detected_protocol = current_protocol;
+
+  // The USB IDs come from the transport, not from a protocol report, so they
+  // have to be restored after every reset. Without this the fields stayed 0
+  // and consumers such as the NUT server could not report ups.vendorid /
+  // ups.productid even though the values were known all along.
+  if (transport_) {
+    ups_data_.device.usb_vendor_id = transport_->get_vendor_id();
+    ups_data_.device.usb_product_id = transport_->get_product_id();
+  }
   
   // Read data through protocol
   bool success = active_protocol_->read_data(ups_data_);

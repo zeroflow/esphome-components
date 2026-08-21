@@ -137,6 +137,7 @@ protected:
   std::vector<std::string> get_available_commands();
   bool execute_command(const std::string &command);
   std::string format_nut_value(const std::string &value);
+  static std::string format_usb_id(uint16_t id);
   std::vector<std::string> split_args(const std::string &args);
   
   // Data access using provider pattern (like status LED component)

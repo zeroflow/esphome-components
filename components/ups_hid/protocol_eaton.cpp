@@ -7,6 +7,7 @@
 #include "freertos/portmacro.h"
 #include "esp_err.h"
 #include "esp_log_buffer.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include <algorithm>
 #include <cctype>
@@ -205,9 +206,11 @@ bool EatonProtocol::read_data(UpsData &data) {
     parse_beeper_status_report(beeper_status_report, data);
   }
 
-  // FIXME
-  set_remaining_capacity_limit(30);
-  // FIXME
+  // Kein set_remaining_capacity_limit() hier. Die Vorlage rief das - als FIXME
+  // markiert - bei jedem Poll auf und ueberschrieb damit alle 10 s die
+  // Abschaltschwelle der USV mit einem fest verdrahteten Wert. An der Ellipse
+  // ECO 1200 nachgewiesen: die Schwelle sprang beim ersten Lesezyklus von
+  // 20 % auf 30 %. read_data() darf das Geraet nicht veraendern.
 
   // Set frequency to NaN - not available for Eaton CP1500 model
   // Try to read frequency from HID reports
@@ -287,22 +290,37 @@ bool EatonProtocol::read_usb_descriptor(uint8_t index, std::string &string, cons
 }
 
 void EatonProtocol::parse_device_information_report(const HidReport &report, UpsData &data) {
-  if (report.data.size() < 8) {
-    ESP_LOGW(EATON_TAG, "Device information report too short: %zu bytes", report.data.size());
+  // Path: UPS.PowerSummary.i*, Type: Feature, ReportID: 0x10
+  //
+  // The payload is a list of USB string descriptor indices:
+  //   [ID, iDeviceChemistry, iManufacturer, iModel, iProduct,
+  //    (iReferenceNumber,) iSerialNumber, iVersion]
+  //
+  // iReferenceNumber is device specific. The Eaton 3S the original mapping came
+  // from sends all seven indices (8 bytes); the Ellipse ECO 1200 omits it and
+  // sends six (7 bytes), which shifts serial and version down by one. Verified
+  // on the device: report 0x10 returns [10:05:01:03:02:04:06], and those
+  // descriptors read back as "PbAc", "EATON", "1200", "Ellipse ECO",
+  // "000000000", "02". Requiring 8 bytes discarded all of it, including the
+  // battery chemistry, which is why ups.mfr and ups.model stayed "Unknown".
+  if (report.data.size() < 7) {
+    char hex[limits::MAX_HID_REPORT_SIZE * 3];
+    format_hex_pretty_to(hex, report.data);
+    ESP_LOGW(EATON_TAG, "Device information report 0x%02X too short: %zu bytes [%s]",
+             report.report_id, report.data.size(), hex);
     return;
   }
 
-  // NUT debug: ReportID: 0x10, Offset: 0, Value: 5 (iDeviceChemistry)
-  // These are all USB string descriptor indices.
-  uint8_t device_chemistry_index = report.data[1];
-  uint8_t manufacturer_index = report.data[2];
-  uint8_t model_index = report.data[3];
-  uint8_t product_index = report.data[4];
-  uint8_t reference_number_index = report.data[5];
-  uint8_t serial_number_index = report.data[6];
-  uint8_t version_index = report.data[7];
+  const bool has_reference_number = report.data.size() >= 8;
 
-  // Use real USB string descriptor reading - this will get the battery chemistry
+  uint8_t device_chemistry_index  = report.data[1];
+  uint8_t manufacturer_index      = report.data[2];
+  uint8_t model_index             = report.data[3];
+  uint8_t product_index           = report.data[4];
+  uint8_t reference_number_index  = has_reference_number ? report.data[5] : 0;
+  uint8_t serial_number_index     = has_reference_number ? report.data[6] : report.data[5];
+  uint8_t version_index           = has_reference_number ? report.data[7] : report.data[6];
+
   // NUT shows: UPS.PowerSummary.iDeviceChemistry = "PbAcid"
   std::string device_chemistry;
   if (read_usb_descriptor(device_chemistry_index, device_chemistry, "battery chemistry")) {
@@ -316,33 +334,31 @@ void EatonProtocol::parse_device_information_report(const HidReport &report, Ups
     data.battery.type = battery_chemistry::UNKNOWN;
   }
 
-  // NUT shows: UPS.PowerSummary.iManufacturer, Value: 1 → "EATON"
+  // NUT shows: UPS.PowerSummary.iManufacturer -> "EATON"
   std::string manufacturer;
   read_usb_descriptor(manufacturer_index, manufacturer, "manufacturer");
   data.device.manufacturer = manufacturer;
 
-  // NUT shows: UPS.PowerSummary.iModel, Value: 2 → "XXXX"
+  // The model name is split across two descriptors: iProduct carries the
+  // series ("Ellipse ECO"), iModel the rating ("1200").
   std::string model;
   read_usb_descriptor(model_index, model, "model");
 
-  // NUT shows: UPS.PowerSummary.iProduct, Value: 3 → "Eaton 3S"
   std::string product;
   read_usb_descriptor(product_index, product, "product");
 
-  // The actual model needs iModel and iProduct für Eaton devices
   data.device.model = product + " " + model;
 
-  // NUT shows: UPS.PowerSummary.iReferenceNumber, Value: 7 → "XXXX"
-  std::string reference_number;
-  read_usb_descriptor(reference_number_index, reference_number, "reference number");
-  // Read just for debugging
+  // Read only for diagnostics; NUT does not expose it either.
+  if (has_reference_number) {
+    std::string reference_number;
+    read_usb_descriptor(reference_number_index, reference_number, "reference number");
+  }
 
-  // NUT shows: UPS.PowerSummary.iSerialNumber, Value: 4 → "XXXX"
   std::string serial_number;
   read_usb_descriptor(serial_number_index, serial_number, "serial number");
   data.device.serial_number = serial_number;
 
-  // NUT shows: UPS.PowerSummary.iVersion, Value: 6 → "XXXX"
   std::string version;
   read_usb_descriptor(version_index, version, "version");
   data.device.firmware_version = version;
@@ -361,26 +377,31 @@ void EatonProtocol::parse_battery_runtime_report(const HidReport &report, UpsDat
   // Offset 0 (byte 1): RemainingCapacity (battery %) - Size: 8
   // Offset 8 (bytes 2-4): RunTimeToEmpty - Size: 32, little-endian (IN SECONDS)
   uint8_t battery_percentage = report.data[1];
-  uint16_t runtime_seconds = report.data[2] | (report.data[3] << 8 ) | (report.data[4] << 16 );
+
+  // RunTimeToEmpty is declared Size: 32 at offset 8, i.e. bytes 2..5. The
+  // original mapping read only three bytes into a uint16_t, which silently
+  // truncated any runtime above 18 h. Read the full 32 bit when the report is
+  // long enough and fall back to the shorter form otherwise.
+  uint32_t runtime_seconds = static_cast<uint32_t>(report.data[2]) |
+                             (static_cast<uint32_t>(report.data[3]) << 8) |
+                             (static_cast<uint32_t>(report.data[4]) << 16);
+  if (report.data.size() >= 6) {
+    runtime_seconds |= static_cast<uint32_t>(report.data[5]) << 24;
+  }
 
   // Clamp battery to 100% like NUT does
   data.battery.level = static_cast<float>(battery_percentage > battery::MAX_LEVEL_PERCENT ? battery::MAX_LEVEL_PERCENT : battery_percentage);
 
-  // CRITICAL FIX: Convert runtime from seconds to minutes
-  // Eaton reports runtime in seconds, but ESPHome expects minutes
+  // Eaton reports runtime in seconds, ESPHome expects minutes
   data.battery.runtime_minutes = static_cast<float>(runtime_seconds) / 60.0f;
 
-  // Extract runtime low threshold if available (offset 24 = bytes 4-5)
-  // FIXME - some other report
-  if (report.data.size() >= 6) {
-    uint16_t runtime_low_seconds = report.data[4] | (report.data[5] << 8);
-    data.battery.runtime_low = static_cast<float>(runtime_low_seconds) / 60.0f;  // Convert to minutes
-    ESP_LOGD(EATON_TAG, "Battery: %.0f%%, Runtime: %.1f min (%.0f sec), Runtime Low: %.1f min",
-             data.battery.level, data.battery.runtime_minutes, static_cast<float>(runtime_seconds), data.battery.runtime_low);
-  } else {
-    ESP_LOGD(EATON_TAG, "Battery: %.0f%%, Runtime: %.1f min (%.0f sec raw: %02X %02X%02X)",
-             data.battery.level, data.battery.runtime_minutes, static_cast<float>(runtime_seconds), battery_percentage, report.data[3], report.data[2]);
-  }
+  // No battery.runtime.low here. The original code derived it from bytes 4-5,
+  // which overlap RunTimeToEmpty's own upper bytes - it read the runtime's high
+  // half and called it a threshold, yielding 0 for every realistic runtime. The
+  // author had it marked FIXME. Leaving runtime_low unset keeps the NUT server
+  // from publishing a fabricated battery.runtime.low.
+  ESP_LOGD(EATON_TAG, "Battery: %.0f%%, Runtime: %.1f min (%u sec, %zu byte report)",
+           data.battery.level, data.battery.runtime_minutes, runtime_seconds, report.data.size());
 }
 
 void EatonProtocol::parse_present_status_report(const HidReport &report, UpsData &data) {
@@ -486,20 +507,33 @@ void EatonProtocol::parse_voltage_status_report(const HidReport &report, UpsData
 }
 
 void EatonProtocol::parse_output_voltage_report(const HidReport &report, UpsData &data) {
-  if (report.data.size() < 3) {
-    ESP_LOGW(EATON_TAG, "Input voltage report too short: %zu bytes", report.data.size());
+  // Path: UPS.PowerConverter.Output.Voltage, Type: Feature, ReportID: 0x0e
+  //
+  // Report width is device specific. The Eaton 3S the original mapping came
+  // from answers with [ID, volt_low, volt_high] - 16 bit little endian. The
+  // Ellipse ECO 1200 answers with [ID, volt] - 8 bit; verified on the device,
+  // report 0x0E returns [0E:E6], and 0xE6 = 230 V matches what usbhid-ups
+  // reports as output.voltage for the same unit. Accept both widths rather
+  // than discarding the reading.
+  uint16_t voltage_raw;
+  if (report.data.size() >= 3) {
+    voltage_raw = report.data[1] | (report.data[2] << 8);
+  } else if (report.data.size() == 2) {
+    voltage_raw = report.data[1];
+  } else {
+    char hex[limits::MAX_HID_REPORT_SIZE * 3];
+    format_hex_pretty_to(hex, report.data);
+    ESP_LOGW(EATON_TAG, "Output voltage report 0x%02X too short: %zu bytes [%s]",
+             report.report_id, report.data.size(), hex);
     return;
   }
-
-  // Path: UPS.PowerConverter.Output.Voltage, Type: Feature, ReportID: 0x0e, Offset: 0, Size: 16
-  // NUT debug: Report 0x0e, Value: 231 (matches our 0x00E6 = 230)
-  // Data format: [ID, volt_low, volt_high] - 16-bit little endian
-  uint16_t voltage_raw = report.data[1] | (report.data[2] << 8);
   // Input voltage is in volts directly, no scaling needed (unlike battery voltage)
   data.power.output_voltage = static_cast<float>(voltage_raw);
 
-  ESP_LOGD(EATON_TAG, "Output voltage: %.1fV (raw: 0x%02X%02X = %d)",
-           data.power.output_voltage, report.data[2], report.data[1], voltage_raw);
+  // Print the decoded value, not indexed bytes: report.data[2] does not exist
+  // in the 2-byte form and reading it was out of bounds.
+  ESP_LOGD(EATON_TAG, "Output voltage: %.1fV (raw: 0x%04X, %zu byte report)",
+           data.power.output_voltage, voltage_raw, report.data.size());
 }
 
 
