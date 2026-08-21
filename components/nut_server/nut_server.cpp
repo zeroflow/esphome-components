@@ -328,54 +328,65 @@ void NutServerComponent::process_command(NutClient &client, const std::string &c
   } else if (cmd == "UPSDVER") {
     handle_upsdver(client);
   }
-  // Commands requiring authentication
-  else if (!password_.empty() && !client.is_authenticated()) {
-    send_error(client, "ACCESS-DENIED");
-  } else {
-    // Authenticated commands
-    if (cmd == "LIST") {
-      // Parse LIST subcommand
-      size_t sub_pos = args.find(' ');
-      std::string subcmd = (sub_pos != std::string::npos) ? 
-                           args.substr(0, sub_pos) : args;
-      std::string subargs = (sub_pos != std::string::npos) ? 
-                            args.substr(sub_pos + 1) : "";
-      
-      std::transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
-      
-      if (subcmd == "UPS") {
-        handle_list_ups(client);
-      } else if (subcmd == "VAR") {
-        handle_list_var(client, subargs);
-      } else if (subcmd == "CMD") {
-        handle_list_cmd(client, subargs);
-      } else if (subcmd == "CLIENTS") {
-        handle_list_clients(client);
-      } else if (subcmd == "RW") {
-        handle_list_rwvar(client, subargs);
-      } else if (subcmd == "ENUM") {
-        handle_list_enum(client, subargs);
-      } else if (subcmd == "RANGE") {
-        handle_list_range(client, subargs);
-      } else {
-        send_error(client, "INVALID-ARGUMENT");
-      }
-    } else if (cmd == "GET") {
-      // Parse GET subcommand
-      size_t sub_pos = args.find(' ');
-      std::string subcmd = (sub_pos != std::string::npos) ? 
-                           args.substr(0, sub_pos) : args;
-      std::string subargs = (sub_pos != std::string::npos) ? 
-                            args.substr(sub_pos + 1) : "";
-      
-      std::transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
-      
-      if (subcmd == "VAR") {
-        handle_get_var(client, subargs);
-      } else {
-        send_error(client, "INVALID-ARGUMENT");
-      }
-    } else if (cmd == "SET") {
+  // Lesende Kommandos. upsd verlangt dafuer keine Anmeldung: upsc kommt ganz
+  // ohne Zugangsdaten aus, upsd.users regelt nur SET, INSTCMD, FSD und die
+  // upsmon-Rolle. Lagen sie hinter der Anmeldung, beantwortete der Server die
+  // anonyme Statusabfrage von pfSense mit ERR ACCESS-DENIED.
+  else if (cmd == "LIST") {
+    // Parse LIST subcommand
+    size_t sub_pos = args.find(' ');
+    std::string subcmd = (sub_pos != std::string::npos) ? 
+                         args.substr(0, sub_pos) : args;
+    std::string subargs = (sub_pos != std::string::npos) ? 
+                          args.substr(sub_pos + 1) : "";
+    
+    std::transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+    
+    if (subcmd == "UPS") {
+      handle_list_ups(client);
+    } else if (subcmd == "VAR") {
+      handle_list_var(client, subargs);
+    } else if (subcmd == "CMD") {
+      handle_list_cmd(client, subargs);
+    } else if (subcmd == "CLIENTS") {
+      handle_list_clients(client);
+    } else if (subcmd == "RW") {
+      handle_list_rwvar(client, subargs);
+    } else if (subcmd == "ENUM") {
+      handle_list_enum(client, subargs);
+    } else if (subcmd == "RANGE") {
+      handle_list_range(client, subargs);
+    } else {
+      send_error(client, "INVALID-ARGUMENT");
+    }
+  } else if (cmd == "GET") {
+    // Parse GET subcommand
+    size_t sub_pos = args.find(' ');
+    std::string subcmd = (sub_pos != std::string::npos) ? 
+                         args.substr(0, sub_pos) : args;
+    std::string subargs = (sub_pos != std::string::npos) ? 
+                          args.substr(sub_pos + 1) : "";
+    
+    std::transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+    
+    if (subcmd == "VAR") {
+      handle_get_var(client, subargs);
+    } else {
+      send_error(client, "INVALID-ARGUMENT");
+    }
+  } else if (cmd == get_ups_name()) {
+    // Legacy upsc -l format: sends UPS name directly as command
+    // This is for old-style variable name support
+    handle_legacy_list_vars(client, cmd);
+  }
+  // Schreibende Kommandos bleiben angemeldeten Clients vorbehalten.
+  else if (cmd == "SET" || cmd == "INSTCMD" || cmd == "FSD") {
+    if (!password_.empty() && !client.is_authenticated()) {
+      send_error(client, "ACCESS-DENIED");
+      return;
+    }
+    
+    if (cmd == "SET") {
       // Parse SET subcommand
       size_t sub_pos = args.find(' ');
       std::string subcmd = (sub_pos != std::string::npos) ? 
@@ -392,16 +403,12 @@ void NutServerComponent::process_command(NutClient &client, const std::string &c
       }
     } else if (cmd == "INSTCMD") {
       handle_instcmd(client, args);
-    } else if (cmd == "FSD") {
-      handle_fsd(client, args);
-    } else if (cmd == get_ups_name()) {
-      // Legacy upsc -l format: sends UPS name directly as command
-      // This is for old-style variable name support
-      handle_legacy_list_vars(client, cmd);
     } else {
-      ESP_LOGW(TAG, "Unknown command received: '%s' with args: '%s'", cmd.c_str(), args.c_str());
-      send_error(client, "UNKNOWN-COMMAND");
+      handle_fsd(client, args);
     }
+  } else {
+    ESP_LOGW(TAG, "Unknown command received: '%s' with args: '%s'", cmd.c_str(), args.c_str());
+    send_error(client, "UNKNOWN-COMMAND");
   }
 }
 
