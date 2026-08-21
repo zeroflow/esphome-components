@@ -269,11 +269,15 @@ void NutServerComponent::disconnect_client(NutClient &client) {
 }
 
 void NutServerComponent::cleanup_inactive_clients() {
-  uint32_t now = millis();
+  // millis() erst unter dem Lock lesen. Der NUT-Server-Task haelt clients_mutex_
+  // ueber den kompletten Client-Durchgang inklusive recv und send; wer die Zeit
+  // vor dem Lock nimmt, wacht mit einem now auf, das hinter dem inzwischen
+  // fortgeschriebenen last_activity liegt.
   std::lock_guard<std::mutex> lock(clients_mutex_);
+  uint32_t now = millis();
   
   for (auto &client : clients_) {
-    if (client.is_active() && (now - client.last_activity) > CLIENT_TIMEOUT_MS) {
+    if (client.is_active() && nut_client_timed_out(now, client.last_activity, CLIENT_TIMEOUT_MS)) {
       ESP_LOGD(TAG, "Client timeout, disconnecting");
       disconnect_client(client);
     }

@@ -2,6 +2,7 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <string>
@@ -33,6 +34,17 @@ static constexpr size_t MAX_RESPONSE_LENGTH = 2048;
 static constexpr uint8_t DEFAULT_MAX_CLIENTS = 4;
 static constexpr uint8_t MAX_LOGIN_ATTEMPTS = 3;
 static constexpr uint32_t CLIENT_TIMEOUT_MS = 60000;  // 60 seconds
+
+// Leerlauf eines Clients bewerten. Die Differenz wird vorzeichenbehaftet
+// ausgewertet, weil last_activity dem uebergebenen now voraus sein kann: den
+// Wert setzt der NUT-Server-Task, now liest der ESPHome-Haupttask. Als
+// vorzeichenlose Differenz liefe now - last_activity dann unter und eine
+// gerade erst bediente Verbindung saehe aus wie 49 Tage Leerlauf -- sie wuerde
+// mitten im Protokollablauf und ohne Antwort geschlossen. Der Umweg ueber
+// int32_t traegt zugleich ueber den millis()-Ueberlauf hinweg.
+inline bool nut_client_timed_out(uint32_t now, uint32_t last_activity, uint32_t timeout_ms) {
+  return static_cast<int32_t>(now - last_activity) > static_cast<int32_t>(timeout_ms);
+}
 
 // NUT protocol version
 static constexpr const char* NUT_VERSION = "2.8.0";
