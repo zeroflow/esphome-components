@@ -366,8 +366,10 @@ void UpsHidComponent::update_sensors() {
       state = !ups_data_.power.input_voltage_valid();
     } else if (type == binary_sensor_type::LOW_BATTERY) {
       state = ups_data_.battery.is_low();
+    } else if (type == binary_sensor_type::CHARGING) {
+      state = ups_data_.battery.status == battery_status::CHARGING;
     }
-    
+
     sensor->publish_state(state);
   }
 #endif
