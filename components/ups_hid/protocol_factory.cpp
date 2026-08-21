@@ -1,4 +1,5 @@
 #include "protocol_factory.h"
+#include "constants_ups.h"
 #include "ups_hid.h"
 #include "esphome/core/log.h"
 #include <algorithm>
@@ -27,6 +28,7 @@ ProtocolFactory::get_fallback_registry() {
 // matters.
 std::unique_ptr<UpsProtocolBase> create_cyberpower_protocol(UpsHidComponent* parent);
 std::unique_ptr<UpsProtocolBase> create_apc_protocol(UpsHidComponent* parent);
+std::unique_ptr<UpsProtocolBase> create_eaton_protocol(UpsHidComponent* parent);
 std::unique_ptr<UpsProtocolBase> create_generic_protocol(UpsHidComponent* parent);
 
 void ProtocolFactory::ensure_initialized() {
@@ -63,6 +65,14 @@ void ProtocolFactory::register_builtin_protocols() {
     apc.supported_vendors = {0x051D};
     apc.priority = 100;
     register_protocol_for_vendor(0x051D, apc);
+
+    ProtocolInfo eaton;
+    eaton.creator = create_eaton_protocol;
+    eaton.name = "Eaton HID Protocol";
+    eaton.description = "Eaton HID protocol with comprehensive sensor support and test functionality";
+    eaton.supported_vendors = {usb::VENDOR_ID_EATON};
+    eaton.priority = 100;
+    register_protocol_for_vendor(usb::VENDOR_ID_EATON, eaton);
 
     ProtocolInfo generic;
     generic.creator = create_generic_protocol;

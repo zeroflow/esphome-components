@@ -58,6 +58,8 @@ namespace voltage {
 namespace defaults {
     static constexpr int CYBERPOWER_SHUTDOWN_DELAY_SEC = 60;
     static constexpr int CYBERPOWER_STARTUP_DELAY_SEC = 120;
+    static constexpr int EATON_SHUTDOWN_DELAY_SEC = 20;
+    static constexpr int EATON_STARTUP_DELAY_SEC = 30;
     static constexpr int REBOOT_TIMER_DEFAULT = -10;
     static constexpr uint16_t AUTO_DETECT_VENDOR_ID = 0;
     static constexpr uint16_t AUTO_DETECT_PRODUCT_ID = 0;
@@ -181,6 +183,7 @@ namespace sensor_type {
     static constexpr const char* INPUT_VOLTAGE = "input_voltage";
     static constexpr const char* INPUT_VOLTAGE_NOMINAL = "input_voltage_nominal";
     static constexpr const char* OUTPUT_VOLTAGE = "output_voltage";
+    static constexpr const char* OUTPUT_VOLTAGE_NOMINAL = "output_voltage_nominal";
     static constexpr const char* LOAD_PERCENT = "load_percent";
     static constexpr const char* FREQUENCY = "frequency";
     static constexpr const char* INPUT_TRANSFER_LOW = "input_transfer_low";
@@ -239,6 +242,7 @@ namespace sensitivity {
 namespace protocol {
     static constexpr const char* APC_HID = "APC HID";
     static constexpr const char* CYBERPOWER = "CyberPower";
+    static constexpr const char* EATON = "Eaton";
     static constexpr const char* GENERIC = "Generic";
     static constexpr const char* NONE = "None";
 }
@@ -248,6 +252,7 @@ namespace usb {
     // Common vendor IDs
     static constexpr uint16_t VENDOR_ID_APC = 0x051D;
     static constexpr uint16_t VENDOR_ID_CYBERPOWER = 0x0764;
+    static constexpr uint16_t VENDOR_ID_EATON = 0x0463;
     
     // Common product IDs
     static constexpr uint16_t PRODUCT_ID_APC_BACK_UPS_ES_700 = 0x0002; // Back-UPS ES 700G (INPUT-ONLY)

@@ -43,6 +43,11 @@ SENSOR_TYPES = {
         "device_class": DEVICE_CLASS_VOLTAGE,
         "accuracy_decimals": 1,
     },
+    "output_voltage_nominal": {
+        "unit": UNIT_VOLT,
+        "device_class": DEVICE_CLASS_VOLTAGE,
+        "accuracy_decimals": 0,
+    },
     "load_percent": {
         "unit": UNIT_PERCENT,
         "device_class": DEVICE_CLASS_POWER_FACTOR,

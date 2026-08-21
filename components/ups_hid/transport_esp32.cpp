@@ -98,6 +98,25 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         return ESP_ERR_INVALID_ARG;
     }
 
+    // Eaton/MGE devices hang the control transfer on a handful of report IDs;
+    // the request never completes, the loop task stops feeding the task
+    // watchdog and the device reboots (upstream issue #6, crash right after
+    // "HID GET_REPORT: type=0x01, id=0x30"). Refuse those reports outright.
+    // Scoped to the Eaton vendor ID so other vendors keep probing them.
+    if (device_.vendor_id == usb::VENDOR_ID_EATON) {
+        switch (report_id) {
+            case 0x16:
+            case 0x30:
+            case 0x31:
+            case 0x40:
+            case 0x50:
+                ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT: report 0x%02X disabled for Eaton devices", report_id);
+                return ESP_ERR_INVALID_ARG;
+            default:
+                break;
+        }
+    }
+
     ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT: type=0x%02X, id=0x%02X, max_len=%zu", 
              report_type, report_id, *data_len);
     
