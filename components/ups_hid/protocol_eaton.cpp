@@ -1466,22 +1466,19 @@ std::unique_ptr<UpsProtocolBase> create_eaton_protocol(UpsHidComponent *parent) 
   return std::make_unique<EatonProtocol>(parent);
 }
 
-namespace {
-struct EatonProtocolRegistration {
-  EatonProtocolRegistration() {
-    ESP_LOGI("ups_hid.factory", "Registering Eaton protocol");
-    ProtocolFactory::ProtocolInfo info;
-    info.name = "eaton";
-    info.priority = 100;
-    info.creator = [](UpsHidComponent *parent) -> std::unique_ptr<UpsProtocolBase> {
-      return create_eaton_protocol(parent);
-    };
-    ProtocolFactory::register_protocol_for_vendor(0x0463, info);
-  }
-};
-
-static EatonProtocolRegistration eaton_protocol_registration;
-}  // namespace
-
 }  // namespace ups_hid
 }  // namespace esphome
+
+// Register Eaton protocol for vendor ID 0x0463
+//
+// Uses the shared macro rather than a hand-written registrar. The macro's
+// constructor does not log: it runs during static initialization, before
+// App.setup() constructs the Logger, and esp_log_printf_() (core/log.cpp)
+// only null-checks logger::global_logger under ESPHOME_DEBUG - which release
+// builds do not define. A log call here dereferences null and resets the
+// device before the logger or the network are up, so the failure is invisible
+// over the API and ends in an OTA rollback to the previous slot.
+//
+// Name and description match register_builtin_protocols() so that the
+// duplicate suppression in register_protocol_for_vendor() keeps a single entry.
+REGISTER_UPS_PROTOCOL_FOR_VENDOR(0x0463, eaton_hid_protocol, esphome::ups_hid::create_eaton_protocol, "Eaton HID Protocol", "Eaton HID protocol with comprehensive sensor support and test functionality", 100);
