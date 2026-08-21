@@ -1170,26 +1170,34 @@ void EatonProtocol::parse_test_result_report(const HidReport &report, UpsData &d
 }
 */
 void EatonProtocol::read_frequency_data(UpsData &data) {
-  // Initialize to NaN
+  // Initialize to NaN. Report 0x0D carries both ConfigApparentPower and
+  // ConfigFrequency (same UPS.Flow collection), read together below.
   data.power.output_frequency_nominal = NAN;
+  data.power.apparent_power_nominal = NAN;
 
   HidReport config_frequency_report;
   if (read_hid_report(CONFIG_FREQUENCY_REPORT_ID, config_frequency_report)) {
-    parse_config_frequency_report(config_frequency_report, data);
+    parse_config_flow_report(config_frequency_report, data);
   }
 }
 
-void EatonProtocol::parse_config_frequency_report(const HidReport &report, UpsData &data) {
+void EatonProtocol::parse_config_flow_report(const HidReport &report, UpsData &data) {
   if (report.data.size() < 4) {
-    ESP_LOGW(EATON_TAG, "Config frequency report too short: %zu bytes", report.data.size());
+    ESP_LOGW(EATON_TAG, "Config flow report too short: %zu bytes", report.data.size());
     return;
   }
+
+  // Path: UPS.Flow.[4].ConfigApparentPower, Type: Feature, ReportID: 0x0D, Bytes 1-2 (16-bit LE)
+  uint16_t apparent_power_raw = report.data[1] | (report.data[2] << 8);
+  data.power.apparent_power_nominal = static_cast<float>(apparent_power_raw);
 
   // Path: UPS.Flow.[4].ConfigFrequency, Type: Feature, ReportID: 0x0D, Byte 3
   // Nominal frequency of the output flow, not a measured input frequency.
   uint8_t freq_raw = report.data[3];
   data.power.output_frequency_nominal = static_cast<float>(freq_raw);
 
+  ESP_LOGD(EATON_TAG, "Apparent power nominal: %.0fVA (raw: 0x%04X = %u)",
+           data.power.apparent_power_nominal, apparent_power_raw, apparent_power_raw);
   ESP_LOGD(EATON_TAG, "Output frequency nominal: %.1fHz (raw: 0x%02X = %d)",
            data.power.output_frequency_nominal, freq_raw, freq_raw);
 }
