@@ -50,6 +50,45 @@ struct ControlTransferCtx {
     std::atomic<int> *inflight_counter{nullptr};
 };
 
+// Haelt den In-Flight-Zaehler von *vor* dem Lesen von device_.dev_hdl bis zum Submit
+// oben.
+//
+// Der Zaehler wurde bisher unmittelbar vor usb_host_transfer_submit_control() erhoeht.
+// Das schliesst das Fenster "eingereiht, aber noch nicht gezaehlt" -- nicht aber das
+// davor: zwischen der Kopie des Geraetehandles unter device_mutex_ und dem Submit
+// liegen Allokation, Semaphor und Kontext, und in dieser Zeit haelt der Aufrufer
+// bereits ein gueltiges Handle, waehrend der Zaehler noch 0 meldet. Der usb_client_task
+// hat hoehere Prioritaet als der Loop-Task und darf dort jederzeit dazwischen; ein
+// usb_host_device_close() aus der Erholungsstufe 2 saehe die Vorbedingung als erfuellt
+// an, und der Aufrufer reichte den Transfer danach auf einem geschlossenen Geraet ein.
+//
+// Zusammen mit device_mutex_ ergibt die Klammer die Zusage, auf die sich Stufe 2
+// stuetzt: wer die Sperre haelt und den Zaehler auf 0 liest, weiss, dass niemand eine
+// Kopie des Handles haelt -- denn wer eine haelt, hat vor dem Nehmen derselben Sperre
+// erhoeht. Wer erst danach kommt, findet nullptr vor. Der Zaehler bleibt damit eine
+// obere Schranke, nur eine groessere als zuvor.
+class ControlTransferReservation {
+public:
+    explicit ControlTransferReservation(std::atomic<int> &counter) : counter_(&counter) {
+        counter_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    ControlTransferReservation(const ControlTransferReservation &) = delete;
+    ControlTransferReservation &operator=(const ControlTransferReservation &) = delete;
+    ~ControlTransferReservation() {
+        if (counter_ != nullptr) {
+            counter_->fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    // Der Transfer ist eingereiht: ab jetzt zaehlt der Completion-Callback herunter,
+    // und zwar genau einmal. Wird das hier vergessen, zaehlen beide -- deshalb steht
+    // der Aufruf unmittelbar hinter dem geglueckten Submit.
+    void commit() { counter_ = nullptr; }
+
+private:
+    std::atomic<int> *counter_;
+};
+
 // Bildet den rohen Transferstatus auf einen sprechenden Fehlercode ab. Frueher
 // wurde jeder Status ausser COMPLETED pauschal zu ESP_FAIL eingeebnet.
 static esp_err_t control_transfer_status_to_err(usb_transfer_status_t status) {
@@ -195,6 +234,9 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     // den xSemaphoreTake() gehalten werden -- das wuerde den usb_client_task fuer die
     // Dauer des Transfers aussperren und genau die Verklemmung erzeugen, die
     // handle_device_gone() heute vermeidet.
+    // Vor der Sperre, nicht erst vor dem Submit: siehe ControlTransferReservation.
+    ControlTransferReservation reservation(inflight_control_);
+
     usb_device_handle_t dev_hdl;
     usb_host_client_handle_t client_hdl;
     uint8_t interface_num;
@@ -289,16 +331,12 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    // Der Zaehler muss konservativ sein, also lieber zu hoch als zu niedrig: waere
-    // das Inkrement erst nach dem Submit, laege dazwischen ein Fenster, in dem der
-    // Transfer bereits beim Host-Stack eingereiht ist, der Zaehler aber noch 0
-    // liest. Genau dort duerfte ein anderer Task die Vorbedingung
-    // inflight_control() == 0 als erfuellt sehen und ein usb_host_device_close()
-    // absetzen -- das laeuft in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058).
-    // Deshalb vor dem Submit hoch; nur auf dem Fehlerzweig wieder herunter.
-    inflight_control_.fetch_add(1, std::memory_order_acq_rel);
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        // Ab hier zaehlt der Completion-Callback herunter -- der kann schon gelaufen
+        // sein, bevor diese Zeile ausgefuehrt wird, deshalb gibt commit() den Anspruch
+        // nur auf, statt selbst zu zaehlen.
+        reservation.commit();
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {
@@ -326,9 +364,8 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID GET_REPORT: %s", esp_err_to_name(ret));
-        // Nicht eingereiht -> kein Callback -> das Inkrement von oben zuruecknehmen.
-        // Genau einmal: der Callback, der sonst dekrementiert, laeuft hier nie an.
-        inflight_control_.fetch_sub(1, std::memory_order_acq_rel);
+        // Nicht eingereiht -> kein Callback. Die Reservierung bleibt uncommitted und
+        // wird beim Verlassen der Funktion zurueckgenommen -- genau einmal.
         // Davon unabhaengig die Callback-Referenz des Kontexts aufloesen -- eigene
         // Buchfuehrung, bleibt wie sie ist.
         release_control_transfer_ctx(ctx);
@@ -344,6 +381,8 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
                                            const uint8_t* data, size_t data_len,
                                            uint32_t timeout_ms) {
     // Kopie der Handles unter Sperre -- Begruendung siehe hid_get_report().
+    ControlTransferReservation reservation(inflight_control_);
+
     usb_device_handle_t dev_hdl;
     usb_host_client_handle_t client_hdl;
     uint8_t interface_num;
@@ -416,16 +455,12 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    // Der Zaehler muss konservativ sein, also lieber zu hoch als zu niedrig: waere
-    // das Inkrement erst nach dem Submit, laege dazwischen ein Fenster, in dem der
-    // Transfer bereits beim Host-Stack eingereiht ist, der Zaehler aber noch 0
-    // liest. Genau dort duerfte ein anderer Task die Vorbedingung
-    // inflight_control() == 0 als erfuellt sehen und ein usb_host_device_close()
-    // absetzen -- das laeuft in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058).
-    // Deshalb vor dem Submit hoch; nur auf dem Fehlerzweig wieder herunter.
-    inflight_control_.fetch_add(1, std::memory_order_acq_rel);
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        // Ab hier zaehlt der Completion-Callback herunter -- der kann schon gelaufen
+        // sein, bevor diese Zeile ausgefuehrt wird, deshalb gibt commit() den Anspruch
+        // nur auf, statt selbst zu zaehlen.
+        reservation.commit();
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK) {
@@ -442,9 +477,8 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID SET_REPORT: %s", esp_err_to_name(ret));
-        // Nicht eingereiht -> kein Callback -> das Inkrement von oben zuruecknehmen.
-        // Genau einmal: der Callback, der sonst dekrementiert, laeuft hier nie an.
-        inflight_control_.fetch_sub(1, std::memory_order_acq_rel);
+        // Nicht eingereiht -> kein Callback. Die Reservierung bleibt uncommitted und
+        // wird beim Verlassen der Funktion zurueckgenommen -- genau einmal.
         // Davon unabhaengig die Callback-Referenz des Kontexts aufloesen -- eigene
         // Buchfuehrung, bleibt wie sie ist.
         release_control_transfer_ctx(ctx);
@@ -461,6 +495,8 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     result.clear();
     
     // Kopie der Handles unter Sperre -- Begruendung siehe hid_get_report().
+    ControlTransferReservation reservation(inflight_control_);
+
     usb_device_handle_t dev_hdl;
     usb_host_client_handle_t client_hdl;
     {
@@ -527,16 +563,12 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    // Der Zaehler muss konservativ sein, also lieber zu hoch als zu niedrig: waere
-    // das Inkrement erst nach dem Submit, laege dazwischen ein Fenster, in dem der
-    // Transfer bereits beim Host-Stack eingereiht ist, der Zaehler aber noch 0
-    // liest. Genau dort duerfte ein anderer Task die Vorbedingung
-    // inflight_control() == 0 als erfuellt sehen und ein usb_host_device_close()
-    // absetzen -- das laeuft in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058).
-    // Deshalb vor dem Submit hoch; nur auf dem Fehlerzweig wieder herunter.
-    inflight_control_.fetch_add(1, std::memory_order_acq_rel);
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        // Ab hier zaehlt der Completion-Callback herunter -- der kann schon gelaufen
+        // sein, bevor diese Zeile ausgefuehrt wird, deshalb gibt commit() den Anspruch
+        // nur auf, statt selbst zu zaehlen.
+        reservation.commit();
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {
@@ -596,9 +628,8 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit string descriptor request: %s", esp_err_to_name(ret));
-        // Nicht eingereiht -> kein Callback -> das Inkrement von oben zuruecknehmen.
-        // Genau einmal: der Callback, der sonst dekrementiert, laeuft hier nie an.
-        inflight_control_.fetch_sub(1, std::memory_order_acq_rel);
+        // Nicht eingereiht -> kein Callback. Die Reservierung bleibt uncommitted und
+        // wird beim Verlassen der Funktion zurueckgenommen -- genau einmal.
         // Davon unabhaengig die Callback-Referenz des Kontexts aufloesen -- eigene
         // Buchfuehrung, bleibt wie sie ist.
         release_control_transfer_ctx(ctx);
