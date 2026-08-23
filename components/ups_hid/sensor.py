@@ -25,7 +25,13 @@ from esphome.const import (
 )
 
 
-from . import ups_hid_ns, UpsHidComponent, CONF_UPS_HID_ID
+from . import (
+    ups_hid_ns,
+    UpsHidComponent,
+    CONF_UPS_HID_ID,
+    apply_type_defaults,
+    validate_type_defaults,
+)
 
 DEPENDENCIES = ["ups_hid"]
 
@@ -207,19 +213,9 @@ _TYPE_DEFAULT_KEYS = {
     "accuracy_decimals": (CONF_ACCURACY_DECIMALS, sensor.validate_accuracy_decimals),
 }
 
-# Selbsttest beim Laden der Komponente: wer SENSOR_TYPES einen Vorgabeschluessel gibt,
-# ohne ihn oben einzutragen, faellt sofort und laut auf die Nase statt spaeter und still
-# im C++-Uebersetzer. Das ist der eigentliche Riegel -- ein weiterer Enum-Schluessel
-# (etwa entity_category) kann den alten Fehler nicht mehr zurueckbringen.
-for _ups_type, _ups_defaults in SENSOR_TYPES.items():
-    for _ups_key in _ups_defaults:
-        if _ups_key not in _TYPE_DEFAULT_KEYS:
-            raise ValueError(
-                f"ups_hid/sensor.py: SENSOR_TYPES['{_ups_type}'] fuehrt die Vorgabe "
-                f"'{_ups_key}', fuer die es in _TYPE_DEFAULT_KEYS keinen Validator gibt. "
-                f"Trag ihn dort ein -- eine Vorgabe ohne Validator landet ungeprueft in "
-                f"der Codegenerierung."
-            )
+# Selbsttest beim Laden der Komponente, gemeinsam mit binary_sensor.py und number.py --
+# die Begruendung steht bei validate_type_defaults() in __init__.py.
+validate_type_defaults("sensor.py", "SENSOR_TYPES", SENSOR_TYPES, _TYPE_DEFAULT_KEYS)
 
 
 def _apply_type_defaults(config):
@@ -230,12 +226,7 @@ def _apply_type_defaults(config):
     validated config. The defaults therefore have to land in the config, not in a
     cg.add() call -- and they have to land there validated, see _TYPE_DEFAULT_KEYS.
     """
-    type_defaults = SENSOR_TYPES.get(config[CONF_TYPE], {})
-
-    for name, value in type_defaults.items():
-        key, validator = _TYPE_DEFAULT_KEYS[name]
-        if key not in config:
-            config[key] = validator(value)
+    apply_type_defaults(config, SENSOR_TYPES, _TYPE_DEFAULT_KEYS)
 
     # accuracy_decimals ist die einzige Vorgabe, die auch dann einen Wert bekommt, wenn
     # der Typ keinen nennt. Bestandsverhalten, an dem die Entities haengen.

@@ -13,7 +13,13 @@ from esphome.const import (
     UNIT_PERCENT,
     UNIT_SECOND,
 )
-from . import ups_hid_ns, UpsHidComponent, CONF_UPS_HID_ID
+from . import (
+    ups_hid_ns,
+    UpsHidComponent,
+    CONF_UPS_HID_ID,
+    apply_type_defaults,
+    validate_type_defaults,
+)
 
 DEPENDENCIES = ["ups_hid"]
 
@@ -84,19 +90,33 @@ def _resolve_type(config):
     return config
 
 
+# Die dritte Stelle dieser Bauart, und bis hierher die einzige verbliebene, die roh am
+# Schema vorbei injizierte. Jede Vorgabe geht jetzt durch denselben Validator, den auch
+# das Schema fuer diesen Schluessel benutzt -- die beiden fuer unit und device_class
+# kommen aus der number-Komponente selbst, die drei fuer den Wertebereich sind woertlich
+# die aus CONFIG_SCHEMA weiter unten. Begruendung siehe __init__.py.
+#
+# "enum" ist keine Konfigurationsvorgabe, sondern der C++-Enumwert, den to_code() direkt
+# aus NUMBER_TYPES liest. Er steht hier trotzdem, mit None: sonst schluege der
+# Selbsttest bei ihm an, und ihn dort auszunehmen hiesse, den Riegel aufzumachen.
+_RANGE_VALIDATOR = cv.float_range(min=0, max=7200)
+
+_TYPE_DEFAULT_KEYS = {
+    "enum": None,
+    "unit": (CONF_UNIT_OF_MEASUREMENT, number.validate_unit_of_measurement),
+    "device_class": (CONF_DEVICE_CLASS, number.validate_device_class),
+    "min_value": ("min_value", _RANGE_VALIDATOR),
+    "max_value": ("max_value", _RANGE_VALIDATOR),
+    "step": ("step", cv.positive_float),
+}
+
+# Selbsttest beim Laden der Komponente, gemeinsam mit sensor.py und binary_sensor.py.
+validate_type_defaults("number.py", "NUMBER_TYPES", NUMBER_TYPES, _TYPE_DEFAULT_KEYS)
+
+
 def _apply_type_defaults(config):
     """Fill unit, device class and range from NUMBER_TYPES unless the user set them."""
-    type_defaults = NUMBER_TYPES[config[CONF_TYPE]]
-
-    if CONF_UNIT_OF_MEASUREMENT not in config:
-        config[CONF_UNIT_OF_MEASUREMENT] = type_defaults["unit"]
-    if CONF_DEVICE_CLASS not in config:
-        config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
-    for key in ("min_value", "max_value", "step"):
-        if key not in config:
-            config[key] = type_defaults[key]
-
-    return config
+    return apply_type_defaults(config, NUMBER_TYPES, _TYPE_DEFAULT_KEYS)
 
 
 CONFIG_SCHEMA = cv.All(

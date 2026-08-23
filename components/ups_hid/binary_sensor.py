@@ -10,7 +10,13 @@ from esphome.const import (
     DEVICE_CLASS_POWER,
 )
 
-from . import ups_hid_ns, UpsHidComponent, CONF_UPS_HID_ID
+from . import (
+    ups_hid_ns,
+    UpsHidComponent,
+    CONF_UPS_HID_ID,
+    apply_type_defaults,
+    validate_type_defaults,
+)
 
 DEPENDENCIES = ["ups_hid"]
 
@@ -58,16 +64,11 @@ _TYPE_DEFAULT_KEYS = {
     "device_class": (CONF_DEVICE_CLASS, binary_sensor.validate_device_class),
 }
 
-# Selbsttest beim Laden der Komponente, siehe sensor.py.
-for _ups_type, _ups_defaults in BINARY_SENSOR_TYPES.items():
-    for _ups_key in _ups_defaults:
-        if _ups_key not in _TYPE_DEFAULT_KEYS:
-            raise ValueError(
-                f"ups_hid/binary_sensor.py: BINARY_SENSOR_TYPES['{_ups_type}'] fuehrt die "
-                f"Vorgabe '{_ups_key}', fuer die es in _TYPE_DEFAULT_KEYS keinen Validator "
-                f"gibt. Trag ihn dort ein -- eine Vorgabe ohne Validator landet ungeprueft "
-                f"in der Codegenerierung."
-            )
+# Selbsttest beim Laden der Komponente, gemeinsam mit sensor.py und number.py -- die
+# Begruendung steht bei validate_type_defaults() in __init__.py.
+validate_type_defaults(
+    "binary_sensor.py", "BINARY_SENSOR_TYPES", BINARY_SENSOR_TYPES, _TYPE_DEFAULT_KEYS
+)
 
 
 def _apply_type_defaults(config):
@@ -77,12 +78,7 @@ def _apply_type_defaults(config):
     is applied at code generation time from the validated config -- validated, siehe
     _TYPE_DEFAULT_KEYS.
     """
-    type_defaults = BINARY_SENSOR_TYPES.get(config[CONF_TYPE], {})
-    for name, value in type_defaults.items():
-        key, validator = _TYPE_DEFAULT_KEYS[name]
-        if key not in config:
-            config[key] = validator(value)
-    return config
+    return apply_type_defaults(config, BINARY_SENSOR_TYPES, _TYPE_DEFAULT_KEYS)
 
 
 CONFIG_SCHEMA = cv.All(

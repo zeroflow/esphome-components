@@ -4,6 +4,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ID,
+    CONF_TYPE,
     CONF_UPDATE_INTERVAL,
 )
 
@@ -39,6 +40,62 @@ KNOWN_VENDOR_IDS = {
 
 ups_hid_ns = cg.esphome_ns.namespace("ups_hid")
 UpsHidComponent = ups_hid_ns.class_("UpsHidComponent", cg.PollingComponent)
+
+
+# ---------------------------------------------------------------------------
+# Vorgaben je Entity-Typ: ein Riegel fuer alle drei Plattformen
+# ---------------------------------------------------------------------------
+#
+# Alle Plattformen dieser Komponente fuehren eine Tabelle mit Vorgaben je Typ (unit,
+# device_class, state_class, Wertebereich ...) und setzen sie in einem
+# _apply_type_defaults() nach, das in cv.All(schema, ...) *hinter* dem Schema laeuft.
+# Ein dort roh eingesetzter Wert kommt an keiner Pruefung mehr vorbei.
+#
+# Das ist kein Schoenheitsfehler. In sensor.py hat genau diese Konstruktion
+# set_state_class("measurement") mit einem const char* statt mit sensor::StateClass
+# erzeugt -- die generierte main.cpp uebersetzte nicht. Und der Fehler blieb latent,
+# bis zufaellig eine YAML einen Typ mit dieser Vorgabe instanziierte: das Bau-Gate
+# uebersetzt nur, was auch benutzt wird.
+#
+# Deshalb steht der Riegel hier einmal statt dreimal. Eine dritte Kopie waere die
+# naechste, die beim naechsten Umbau danebenlaeuft.
+
+
+def validate_type_defaults(quelle, tabellenname, typen, vorgabe_schluessel):
+    """Selbsttest beim Laden einer Plattform.
+
+    Wer einer Typtabelle einen Vorgabeschluessel gibt, ohne ihn in
+    ``vorgabe_schluessel`` einzutragen, faellt sofort und laut auf die Nase statt
+    spaeter und still im C++-Uebersetzer.
+    """
+    for typ, vorgaben in typen.items():
+        for schluessel in vorgaben:
+            if schluessel not in vorgabe_schluessel:
+                raise ValueError(
+                    f"ups_hid/{quelle}: {tabellenname}['{typ}'] fuehrt die Vorgabe "
+                    f"'{schluessel}', fuer die es in _TYPE_DEFAULT_KEYS keinen Validator "
+                    f"gibt. Trag ihn dort ein -- eine Vorgabe ohne Validator landet "
+                    f"ungeprueft in der Codegenerierung."
+                )
+
+
+def apply_type_defaults(config, typen, vorgabe_schluessel):
+    """Vorgaben des gewaehlten Typs nachtragen, sofern die YAML sie nicht selbst setzt.
+
+    Jeder Wert geht durch denselben Validator, den auch das Schema fuer diesen
+    Schluessel benutzt. Ein Eintrag ``None`` in ``vorgabe_schluessel`` heisst: dieser
+    Schluessel ist gar keine Konfigurationsvorgabe, sondern wird in ``to_code()``
+    direkt aus der Tabelle gelesen (etwa der C++-Enumwert). Er muss trotzdem dort
+    stehen -- sonst waere der Selbsttest oben nur noch eine Empfehlung.
+    """
+    for name, wert in typen.get(config[CONF_TYPE], {}).items():
+        eintrag = vorgabe_schluessel[name]
+        if eintrag is None:
+            continue
+        key, validator = eintrag
+        if key not in config:
+            config[key] = validator(wert)
+    return config
 
 
 def validate_usb_config(config):
