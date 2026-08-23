@@ -37,9 +37,31 @@ struct ControlTransferCtx {
     SemaphoreHandle_t sem{nullptr};
     usb_transfer_t *transfer{nullptr};
     esp_err_t result{ESP_ERR_TIMEOUT};
+    // Roher Status, wie ihn der Host-Stack gemeldet hat. Die Abbildung auf esp_err_t
+    // wirft Information weg; STALL, NO_DEVICE, CANCELED und ERROR auseinanderhalten
+    // zu koennen ist aber genau das, woran sich eine Erholung entscheidet. Der
+    // Vorbelegungswert steht fuer "Callback ist noch nicht gelaufen".
+    usb_transfer_status_t status{USB_TRANSFER_STATUS_TIMED_OUT};
     size_t actual_bytes{0};
     std::atomic<int> refs{2};  // Aufrufer + Callback
 };
+
+// Bildet den rohen Transferstatus auf einen sprechenden Fehlercode ab. Frueher
+// wurde jeder Status ausser COMPLETED pauschal zu ESP_FAIL eingeebnet.
+static esp_err_t control_transfer_status_to_err(usb_transfer_status_t status) {
+    switch (status) {
+        case USB_TRANSFER_STATUS_COMPLETED:
+            return ESP_OK;
+        case USB_TRANSFER_STATUS_NO_DEVICE:
+            return ESP_ERR_NOT_FOUND;
+        case USB_TRANSFER_STATUS_STALL:
+            return ESP_ERR_INVALID_RESPONSE;
+        case USB_TRANSFER_STATUS_CANCELED:
+            return ESP_ERR_INVALID_STATE;
+        default:
+            return ESP_FAIL;
+    }
+}
 
 static void release_control_transfer_ctx(ControlTransferCtx *ctx) {
     if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
@@ -58,7 +80,10 @@ static void release_control_transfer_ctx(ControlTransferCtx *ctx) {
 // eigenen Callback heraus ist von der USB-Host-Library ausdruecklich erlaubt.
 static void control_transfer_done(usb_transfer_t *t) {
     auto *c = static_cast<ControlTransferCtx *>(t->context);
-    c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
+    // Hier wird nur gesetzt, nicht geloggt: der Callback laeuft im interruptnahen
+    // Kontext des USB-Stacks. Geloggt wird im wartenden Aufrufer.
+    c->status = t->status;
+    c->result = control_transfer_status_to_err(t->status);
     c->actual_bytes = t->actual_num_bytes;
     xSemaphoreGive(c->sem);
     release_control_transfer_ctx(c);
@@ -249,8 +274,13 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
                 *data_len = copy_len;
                 
                 ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT success: received %zu bytes", *data_len);
+            } else if (ret != ESP_OK) {
+                ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT failed: transfer status=%d (%s)",
+                         static_cast<int>(ctx->status), esp_err_to_name(ret));
+                *data_len = 0;
             } else {
-                ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT: No data received");
+                ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT: No data received (transfer status=%d)",
+                         static_cast<int>(ctx->status));
                 *data_len = 0;
                 ret = ESP_FAIL;
             }
@@ -354,7 +384,8 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
             if (ret == ESP_OK) {
                 ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT success");
             } else {
-                ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT failed");
+                ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT failed: transfer status=%d (%s)",
+                         static_cast<int>(ctx->status), esp_err_to_name(ret));
             }
         } else {
             ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT timeout");
@@ -489,8 +520,12 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
                     ESP_LOGW(ESP32_USB_TAG, "String descriptor too short: %zu bytes", desc_len);
                     ret = ESP_ERR_INVALID_SIZE;
                 }
+            } else if (ret != ESP_OK) {
+                ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request failed: transfer status=%d (%s)",
+                         static_cast<int>(ctx->status), esp_err_to_name(ret));
             } else {
-                ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request failed or no data received");
+                ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request returned no data (transfer status=%d)",
+                         static_cast<int>(ctx->status));
                 ret = ESP_FAIL;
             }
         } else {
