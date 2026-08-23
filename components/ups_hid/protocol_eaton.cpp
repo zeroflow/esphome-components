@@ -86,13 +86,38 @@ bool EatonProtocol::initialize() {
 bool EatonProtocol::read_data(UpsData &data) {
   ESP_LOGD(EATON_TAG, "Reading Eaton HID data");
 
-  bool success = false;
+  // Zwei getrennte Merker, weil zwei verschiedene Fragen zu beantworten sind.
+  //
+  // any_report sagt nur, ob ueberhaupt irgendein Report geantwortet hat. Daran haengt
+  // allein, ob Hersteller und Modell stehenbleiben duerfen.
+  //
+  // status_ok ist das Erfolgskriterium des Lesezyklus und haengt an genau einem
+  // Report: 0x01 (PRESENT_STATUS_REPORT_ID). Nur er liefert ACPresent und Discharging,
+  // und nur daraus entstehen OL und OB; ueber BelowRemainingCapacityLimit und
+  // ShutdownImminent entsteht dort auch LB. Fehlt er, hat die Komponente ueber den
+  // Netzzustand schlicht keine Information -- is_online() und is_on_battery() waeren
+  // beide false, und was der NUT-Server daraus meldet, waere erfunden.
+  //
+  // Frueher genuegte ein einziger beliebiger Report, damit der ganze Zyklus als Erfolg
+  // galt. Damit galt ein fast leerer Datensatz als frisch, last_successful_read_ wurde
+  // fortgeschrieben und die Alterspruefung des NUT-Servers griff nie -- der ganze
+  // Zweck jener Pruefung ist aber, dass im Ausfall nichts erfunden wird.
+  //
+  // Bewusst NICHT zur Bedingung gemacht: 0x10 (Geraetetexte), 0x08 (Kapazitaets-
+  // grenzen), 0x06 (Ladung und Restlaufzeit), 0x03 (Eingangsspannungslage), 0x0e
+  // (Ausgangsspannung), 0x12 (Nennspannung), 0x07 (Last), 0x13 und 0x14
+  // (Transfergrenzen), 0x09 und 0x0a (Verzoegerungen), 0x1f (Summer). Sie tragen
+  // Messwerte und Einstellungen, keine Statusaussage. Waeren sie Bedingung, verwuerfe
+  // ein einzelner stummer Nebenreport den ganzen Zyklus samt gueltigem Netzstatus --
+  // ein stummes 0x1f wuerde dann einen echten Stromausfall verschlucken.
+  bool any_report = false;
+  bool status_ok = false;
 
   // Read general device information
   HidReport device_info_report;
   if (read_hid_report(DEVICE_INFORMATION_REPORT_ID, device_info_report)) {
     parse_device_information_report(device_info_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Core sensors (essential for operation)
@@ -100,35 +125,39 @@ bool EatonProtocol::read_data(UpsData &data) {
   HidReport battery_capacity_report;
   if (read_hid_report(BATTERY_CAPACITY_REPORT_ID, battery_capacity_report)) {
     parse_battery_capacity_report(battery_capacity_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Read battery level and runtime (Report 0x06)
   HidReport battery_runtime_report;
   if (read_hid_report(BATTERY_RUNTIME_REPORT_ID, battery_runtime_report)) {
     parse_battery_runtime_report(battery_runtime_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Read status flags (Report 0x01)
   HidReport status_report;
   if (read_hid_report(PRESENT_STATUS_REPORT_ID, status_report)) {
-    parse_present_status_report(status_report, data);
-    success = true;
+    any_report = true;
+    // Nicht das blosse Antworten zaehlt, sondern das gelungene Auswerten: ein zu
+    // kurzer Report laesst parse_present_status_report() ohne jede Zuweisung
+    // zurueckkehren, ACPresent und Discharging haetten dann genauso wenig einen Wert
+    // wie bei gar keiner Antwort.
+    status_ok = parse_present_status_report(status_report, data);
   }
 
   // Read input voltage status report (Report 0x03)
   HidReport voltage_status_report;
   if (read_hid_report(VOLTAGE_STATUS_REPORT_ID, voltage_status_report)) {
     parse_voltage_status_report(voltage_status_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Read output voltage (Report 0x0e)
   HidReport output_voltage_report;
   if (read_hid_report(OUTPUT_VOLTAGE_REPORT_ID, output_voltage_report)) {
     parse_output_voltage_report(output_voltage_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Read output voltage nominal (Report 0x12)
@@ -141,7 +170,7 @@ bool EatonProtocol::read_data(UpsData &data) {
   HidReport battery_system_report;
   if (read_hid_report(BATTERY_SYSTEM_REPORT_ID, battery_system_report)) {
     parse_battery_system_report(battery_system_report, data);
-    success = true;
+    any_report = true;
   }
 
   // Additional sensors (enhance functionality)
@@ -216,8 +245,14 @@ bool EatonProtocol::read_data(UpsData &data) {
   // Try to read frequency from HID reports
   read_frequency_data(data);
 
-  if (success) {
+  if (status_ok) {
     ESP_LOGD(EATON_TAG, "Eaton data read completed successfully");
+  } else if (any_report) {
+    // Das Geraet antwortet, ausgerechnet der Statusreport aber nicht. Der Zyklus gilt
+    // trotzdem als gescheitert: lieber meldet der NUT-Server die Daten als veraltet,
+    // als dass er aus Teildaten einen Netzzustand ableitet, den niemand gemessen hat.
+    ESP_LOGW(EATON_TAG, "Eaton: Statusreport 0x%02X fehlt oder ist unbrauchbar - Lesezyklus gilt als gescheitert",
+             PRESENT_STATUS_REPORT_ID);
   } else {
     ESP_LOGW(EATON_TAG, "Failed to read any Eaton HID reports");
     // Leave manufacturer and model unset when HID communication fails
@@ -225,7 +260,7 @@ bool EatonProtocol::read_data(UpsData &data) {
     data.device.model.clear();
   }
 
-  return success;
+  return status_ok;
 }
 
 bool EatonProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
@@ -405,13 +440,16 @@ void EatonProtocol::parse_battery_runtime_report(const HidReport &report, UpsDat
            data.battery.level, data.battery.runtime_minutes, runtime_seconds, report.data.size());
 }
 
-void EatonProtocol::parse_present_status_report(const HidReport &report, UpsData &data) {
+// Rueckgabe: true, wenn der Report ausgewertet werden konnte. Das ist das
+// Erfolgskriterium von read_data() -- ohne diese Auswertung gibt es keinen
+// Netzzustand, und ohne Netzzustand darf nach aussen keiner gemeldet werden.
+bool EatonProtocol::parse_present_status_report(const HidReport &report, UpsData &data) {
   // Report 0x01 fuehrt laut Deskriptor 3 Nutzbytes: 8 Statusbits, Overload,
   // ShutdownImminent. Mit Report-ID sind das 4 Byte -- data[3] wird gelesen,
   // also muss die Pruefung 4 verlangen.
   if (report.data.size() < 4) {
     ESP_LOGW(EATON_TAG, "Present status report too short: %zu bytes", report.data.size());
-    return;
+    return false;
   }
 
   // Based on NUT debug logs - bit flags in first byte
@@ -492,6 +530,8 @@ void EatonProtocol::parse_present_status_report(const HidReport &report, UpsData
            data.battery.status.c_str(),
            shutdown_imminent ? "Yes" : "No",
            status_byte);
+
+  return true;
 }
 
 void EatonProtocol::parse_voltage_status_report(const HidReport &report, UpsData &data) {

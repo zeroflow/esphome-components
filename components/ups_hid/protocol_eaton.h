@@ -163,7 +163,10 @@ class EatonProtocol : public UpsProtocolBase {
   bool read_hid_report(uint8_t report_id, HidReport &report);
 
   // Parser methods for different reports
-  void parse_present_status_report(const HidReport &report, UpsData &data);
+  // Rueckgabe: true, wenn der Report ausgewertet werden konnte. read_data() macht
+  // den Erfolg des ganzen Lesezyklus davon abhaengig -- ohne diesen Report gibt es
+  // keinen Netzzustand, und ohne Netzzustand darf keiner gemeldet werden.
+  bool parse_present_status_report(const HidReport &report, UpsData &data);
   void parse_voltage_status_report(const HidReport &report, UpsData &data);
   void parse_battery_runtime_report(const HidReport &report, UpsData &data);
   void parse_battery_system_report(const HidReport &report, UpsData &data);
