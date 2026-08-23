@@ -315,6 +315,22 @@ void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *gr
       reopen_blocked_inflight_ = false;
       break;
 
+    case RecoveryStage::PORT_POWER_CYCLE:
+      // Denselben Weg zurueck wie Stufe 2: den Auftrag beim Transport ausdruecklich
+      // zurueckziehen. Der Aufruf raeumt dort die Auftragsflagge, die Stufenvariable der
+      // Zustandsmaschine *und* all_free_seen_ ab -- letzteres setzt sonst niemand
+      // zurueck, und ein stehengebliebenes all_free_seen_ liesse den naechsten Zyklus in
+      // Schritt 6 ein altes Ereignis sehen und sofort weiterlaufen.
+      //
+      // Laeuft die Zustandsmaschine wirklich noch am Port, bleibt der Auftrag dort
+      // stehen und wird von ihren eigenen Fristen beendet. Das ist Absicht: einen Port
+      // mitten im Zyklus zurueckzulassen, weil eine Aufsicht von aussen die Geduld
+      // verliert, waere schlimmer als der Ausfall.
+      if (transport_ != nullptr) {
+        transport_->abandon_port_power_cycle();
+      }
+      break;
+
     default:
       break;
   }
@@ -339,6 +355,17 @@ void UpsHidComponent::supervise_recovery_stage() {
   // ausgerechnet in dem Zustand, fuer den die naechste gebaut ist.
   if (stage == RecoveryStage::REDETECT_PROTOCOL && (!transport_ || !transport_->is_connected())) {
     abandon_recovery_stage(stage, "Transport meldet getrennt, es kommt keine Scheibe mehr");
+    return;
+  }
+
+  // Stufe 3 laeuft vollstaendig im usb_lib_task und hat fuer jede ihrer vier
+  // Wartephasen eine eigene Frist -- die stufenspezifische Aufsicht liegt also dort und
+  // nicht hier; die Notbremse der Komponente steht in poll_port_power_cycle(). Was hier
+  // bleibt, ist die eine Vorbedingung, die die Komponente selbst pruefen kann: ohne
+  // Transport kommt nie wieder ein Ergebnis, und ohne Ergebnis stuende recovery_stage_
+  // fuer immer auf 3.
+  if (stage == RecoveryStage::PORT_POWER_CYCLE && !transport_) {
+    abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte");
     return;
   }
 
@@ -377,18 +404,27 @@ bool UpsHidComponent::evaluate_recovery() {
     return !poll_device_reopen();
   }
 
+  // Dasselbe fuer Stufe 3, und aus demselben Grund: sie zieht sich ueber mehrere Polls
+  // und arbeitet im usb_lib_task. Solange der Root-Port stromlos ist oder das Geraet
+  // gerade neu enumeriert wird, gibt es hier nichts zu entscheiden und erst recht nichts
+  // zu lesen.
+  if (recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE) {
+    return !poll_port_power_cycle();
+  }
+
   // Die Stufen in aufsteigender Reihenfolge. Jede prueft ihren eigenen Ausloeser und
   // ihre eigene Sperrfrist ueber recovery_stage_due(); dass eine Stufe anlaeuft, sperrt
   // die hoeheren nicht -- das erledigt deren eigener, spaeterer Ausloeser.
   //
-  // Hier haengen die Tasks 6 und 7 ihre Stufen an:
-  //   Task 6 -> maybe_start_port_power_cycle()  (RecoveryStage::PORT_POWER_CYCLE)
+  // Hier haengt Task 7 seine Stufe an:
   //   Task 7 -> maybe_start_reboot()            (RecoveryStage::REBOOT)
   maybe_start_protocol_redetect();
   maybe_start_device_reopen();
+  maybe_start_port_power_cycle();
 
-  // Hat Stufe 2 gerade angesetzt, liest dieser Poll nicht mehr.
-  return recovery_stage_ == RecoveryStage::REOPEN_DEVICE;
+  // Hat Stufe 2 oder 3 gerade angesetzt, liest dieser Poll nicht mehr.
+  return recovery_stage_ == RecoveryStage::REOPEN_DEVICE ||
+         recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE;
 }
 
 void UpsHidComponent::maybe_start_device_reopen() {
@@ -513,6 +549,187 @@ bool UpsHidComponent::poll_device_reopen() {
   }
 
   recovery_stage_end(RecoveryStage::REOPEN_DEVICE);
+  return true;
+}
+
+void UpsHidComponent::maybe_start_port_power_cycle() {
+  if (!transport_) {
+    return;
+  }
+
+  // Der Schalter, und er steht standardmaessig auf aus. Die Messungen M1 bis M3 aus
+  // docs/hid-robustheit.md, Abschnitt 8, sind noch nicht gemacht: dass DISCONNINT beim
+  // Loeschen von PRTPWR feuert, belegt kein Datenblatt, sondern nur ein Kommentar von
+  // Espressif (hcd_dwc.c:1233), und VBUS faellt auf dieser Hardware ohnehin nicht
+  // (usb_phy.c:129-131, :168-172). Faellt der Zyklus hier durch, laeuft er ins Leere und
+  // verbrennt dabei ueber Schritt 7 und 10 das Neustart-Budget -- schlimmer als kein
+  // Erholungszyklus. Die Zustandsmaschine ist gebaut, aber sie schlaeft, bis jemand am
+  // Geraet gemessen hat.
+  if (!usb_recovery_) {
+    return;
+  }
+
+  // Eine andere Stufe laeuft. Zwei Stufen gleichzeitig am selben Bus waeren im
+  // Nachhinein nicht auseinanderzuhalten -- und ein Abschalten mitten in einen
+  // laufenden Neu-Oeffnen-Versuch hinein traefe genau den Zustand, in dem der Stack
+  // kein Geraet mehr fuehrt (Panik-Pfad hub.c:435).
+  if (recovery_stage_ != RecoveryStage::NONE) {
+    return;
+  }
+
+  // Ausloeser 1: 15 x update_interval ohne erfolgreichen Read. Der zeitbasierte
+  // Ausloeser steht bewusst *vor* jeder Aussage ueber Stufe 2 und haengt an nichts, was
+  // Stufe 2 tut. Bleibt der usb_client_task wirklich verkeilt, nimmt Stufe 2 keinen
+  // Auftrag mehr an, verbucht damit auch keinen Anlauf, und ein Ausloeser, der auf ihre
+  // Anlaeufe wartet, wartet fuer immer: die kaputte Vorstufe blockierte genau die Stufe,
+  // die den Schaden beheben soll.
+  const bool by_age = cycles_since_read_ >= recovery::STAGE3_TRIGGER_INTERVALS;
+
+  // Ausloeser 2: Stufe 2 ist an ihrer Vorbedingung gescheitert -- ein Control-Transfer
+  // haengt dauerhaft. Genau dafuer gibt es diese Stufe: der Port-Zyklus ist der einzige
+  // oeffentliche Weg, einen eingereihten EP0-Transfer wieder loszuwerden
+  // (usb_host_endpoint_halt/_flush/_clear lehnen Adresse 0 ab, usbh.c:197-207). Auf
+  // Stufe 2 zu warten hiesse hier, auf etwas zu warten, das nachweislich nicht wirken
+  // kann.
+  const bool by_blocked = reopen_blocked_inflight_;
+
+  // Ausloeser 3: Stufe 2 steht dauerhaft auf PENDING. Die Komponente hat ihre
+  // Buchfuehrung ueber die Notbremse laengst freigegeben (sonst waere recovery_stage_
+  // oben nicht NONE), aber der Transport haelt den Auftrag weiter -- der
+  // usb_client_task haengt also mitten in einem USB-Aufruf. Dann nimmt er auch nie
+  // wieder einen Auftrag an, und ohne diesen Ausloeser kaeme die Leiter still zum
+  // Stehen.
+  const bool by_stuck = transport_->reopen_result() == ReopenResult::PENDING;
+
+  // Ausloeser 4: Stufe 2 hat ihre Anlaeufe verbraucht und ist von sich aus in den
+  // Backoff getreten.
+  const uint8_t stage2 = static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE);
+  const bool by_stage2 = recovery_[stage2].attempts >= RECOVERY_POLICY[stage2].max_attempts;
+
+  if (!by_age && !by_blocked && !by_stuck && !by_stage2) {
+    return;
+  }
+
+  // Schritt 11: hoechstens ein Zyklus je 10 Minuten. Die Sperrfrist steht in
+  // RECOVERY_POLICY[PORT_POWER_CYCLE].cooldown_ms; ohne sie liefe ein wirkungsloser
+  // Zyklus in einer Endlosschleife und schaltete den Bus im Minutentakt ab.
+  if (!recovery_stage_due(RecoveryStage::PORT_POWER_CYCLE)) {
+    return;
+  }
+
+  // Bewusst *keine* Vorpruefung auf inflight_control() == 0: anders als Stufe 2 ist
+  // dieser Zyklus gerade der Weg, einen haengenden Transfer aufzuloesen. Er raeumt
+  // eingereihte Transfers sauber ab (Callback mit USB_TRANSFER_STATUS_NO_DEVICE,
+  // hcd_dwc.c:1807/1820), und num_ctrl_xfers_inflight steht auf 0, bevor DEV_GONE beim
+  // Client ankommt. Eine Wartebedingung auf 0 waere hier dieselbe Falle wie bei Stufe 2,
+  // nur ohne Ausweg.
+  //
+  // Die Vorbedingung, die wirklich zaehlt -- genau ein enumeriertes Geraet --, prueft
+  // der usb_lib_task unmittelbar vor dem Abschalten (Schritt 2). Hier gelesen waere sie
+  // bis dahin laengst ueberholt.
+  if (!transport_->request_port_power_cycle()) {
+    ESP_LOGD(TAG, "Erholung Stufe 3 entfaellt: der Transport nimmt keinen Auftrag an");
+    return;
+  }
+
+  recovery_stage_begin(RecoveryStage::PORT_POWER_CYCLE);
+  ESP_LOGW(TAG, "Erholung Stufe 3: Root-Port stromlos schalten (Stack fuehrt %d Geraet(e), "
+                "Transport meldet %s, ausgeloest durch %s)",
+           transport_->device_count(), transport_->is_connected() ? "verbunden" : "getrennt",
+           by_blocked ? "haengenden Transfer"
+                      : (by_stuck ? "verkeilte Stufe 2" : (by_stage2 ? "Stufe 2" : "Alter")));
+}
+
+bool UpsHidComponent::poll_port_power_cycle() {
+  if (!transport_) {
+    abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "kein Transport mehr");
+    return true;
+  }
+
+  const PortPowerResult result = transport_->port_power_result();
+
+  switch (result) {
+    case PortPowerResult::PENDING: {
+      // Laeuft noch. Die eigentlichen Fristen liegen im usb_lib_task, je Wartephase eine
+      // eigene; zusammen sind das rund 13 s. Diese zweite Frist hier ist die Notbremse
+      // fuer den Fall, dass der Lib-Task selbst nicht mehr antwortet -- ein Task, der
+      // nicht mehr laeuft, beantwortet den Auftrag nie. Ohne sie stuende recovery_stage_
+      // fuer immer auf 3 und die Stufe, die einen Dauerausfall beheben soll, waere selbst
+      // einer.
+      const uint8_t idx = static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE);
+      const uint32_t running_ms = millis() - recovery_[idx].last_attempt_ms;
+      if (running_ms <= recovery::PORT_POWER_TOTAL_LIMIT_MS) {
+        ESP_LOGD(TAG, "Erholung Stufe 3 laeuft noch (%u ms)", static_cast<unsigned>(running_ms));
+        return false;
+      }
+      ESP_LOGE(TAG, "Erholung Stufe 3 antwortet seit %u ms nicht -- der usb_lib_task "
+                    "arbeitet den Zyklus nicht ab",
+               static_cast<unsigned>(running_ms));
+      // Ueber den gemeinsamen Ausgang: nur er zieht den Auftrag beim Transport zurueck
+      // und setzt dort all_free_seen_ mit.
+      abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "der usb_lib_task antwortet nicht");
+      return true;
+    }
+
+    case PortPowerResult::SUCCESS:
+      // Der Bus ist wieder da. Ob der Ausfall damit behoben ist, entscheidet erst der
+      // naechste Lesezyklus -- nur der ruft recovery_reset().
+      ESP_LOGI(TAG, "Erholung Stufe 3: Geraet nach dem Port-Zyklus zurueck, der naechste Poll "
+                    "liest wieder");
+      break;
+
+    case PortPowerResult::SKIPPED:
+      // Schritt 2 hat abgebrochen: der Stack fuehrt nicht genau ein Geraet. Das ist kein
+      // Fehler, sondern die Vorbedingung, die den Panik-Pfad hub.c:435 verhindert --
+      // ohne enumeriertes Geraet liefert dev_tree_node_dev_gone() ESP_ERR_NOT_FOUND in
+      // ein ESP_ERROR_CHECK. Die Sperrfrist laeuft trotzdem an: erst ein spaeterer
+      // Anlauf kann eine andere Lage vorfinden.
+      ESP_LOGW(TAG, "Erholung Stufe 3 nicht ausgeloest: Vorbedingung nicht erfuellt "
+                    "(Stack fuehrt %d Geraet(e))",
+               transport_->device_count());
+      break;
+
+    case PortPowerResult::REBOOT_REQUIRED:
+      // Schritte 7 und 10. Der Zyklus ist gefahren, aber der Bus ist nicht
+      // zurueckgekommen: entweder blieb nach dem Abschalten das ALL_FREE aus -- dann hat
+      // der Client nicht geschlossen, es kommt nie zur Port-Recovery
+      // (hcd_dwc.c:1553-1555), und der Port bleibt stromlos --, oder das Geraet hat sich
+      // nach dem Einschalten nicht neu gemeldet. Beides ist der leise Fehlausgang: kein
+      // Absturz, kein Log, nur ein toter Bus.
+      //
+      // Ausdruecklich *nicht*: erneut abschalten (der zweite Power-OFF ist der Weg in
+      // hub.c:435) und nicht usb_host_uninstall() (strikt schlechter, drei zusaetzliche
+      // abort()-Stellen: hub.c:666, hub.c:618, hcd_dwc.c:1437-1441).
+      //
+      // App.safe_reboot() und nicht esp_restart(): nur das faehrt die Shutdown-Hooks und
+      // schliesst API-, OTA- und Socket-Verbindungen geordnet. Der Aufruf steht hier und
+      // damit auf dem Loop-Task -- aus einem USB-Task heraus liefe der Abbau der
+      // Komponenten in genau den Tasks, die dabei abgebaut werden.
+      //
+      // Eine Falschmeldung nach aussen entsteht dabei nicht: Stufe 3 laeuft fruehestens
+      // nach 150 s ohne einen einzigen erfolgreichen Read an, es gibt an dieser Stelle
+      // also keine frischen Statusdaten mehr, die ein echtes LB tragen koennten -- der
+      // NUT-Server meldet ueber die Alterspruefung ehrlich DATA-STALE.
+      //
+      // ACHTUNG Task 7: die Selbstbegrenzung des automatischen Neustarts gehoert dorthin
+      // (hoechstens zwei Neustarts mit 10 min Abstand, hoechstens drei je 24 h, gezaehlt
+      // in einem global mit restore_value: true, plus die Sperre gegen den Verlust eines
+      // echten LB). Bis dahin begrenzt nur die Sperrfrist dieser Stufe -- und die
+      // ueberlebt den Neustart nicht.
+      ESP_LOGE(TAG, "Erholung Stufe 3 ohne Rueckkehr des Geraets -- Neustart");
+      recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
+      App.safe_reboot();
+      return true;
+
+    default:
+      // FAILED, UNSUPPORTED und (theoretisch) IDLE. Kein erneuter Anlauf von hier aus;
+      // die Sperrfrist entscheidet ueber den naechsten.
+      ESP_LOGW(TAG, "Erholung Stufe 3 ohne Erfolg (Stack fuehrt %d Geraet(e))",
+               transport_->device_count());
+      break;
+  }
+
+  recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
   return true;
 }
 
@@ -805,6 +1022,10 @@ void UpsHidComponent::recovery_reset() {
 void UpsHidComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "UPS HID Component:");
   ESP_LOGCONFIG(TAG, "  Simulation Mode: %s", simulation_mode_ ? status::YES : status::NO);
+  // Sichtbar machen, ob die Rettungsmassnahme ueberhaupt scharf ist. Sie ist der einzige
+  // Eingriff der Leiter, der den Bus wirklich abschaltet, und sie steht bis zu den
+  // Messungen M1 bis M3 standardmaessig still.
+  ESP_LOGCONFIG(TAG, "  USB Recovery (Stufe 3): %s", usb_recovery_ ? status::YES : status::NO);
   
   if (transport_ && transport_->is_connected()) {
     ESP_LOGCONFIG(TAG, "  USB Vendor ID: 0x%04X", transport_->get_vendor_id());
@@ -1041,7 +1262,7 @@ void UpsHidComponent::publish_usb_state() {
   // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
   // 0 und 6 pendelte. cyc ist die Zahl der Polls seit dem letzten erfolgreichen
   // Read -- die Groesse, die im Dauerausfall monoton waechst, egal wo es klemmt.
-  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 / Anlaeufe der Stufe 2",
+  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 / Stufe 2 / Stufe 3",
   // beide ueber die gesamte Laufzeit. Die beiden hinteren Werte werden nie
   // zurueckgesetzt und beantworten damit die Frage, ob sich das Geraet schon einmal von
   // selbst gefangen hat -- und auf welcher Stufe. Ein angehaengtes "!" heisst: Stufe 2
@@ -1049,8 +1270,12 @@ void UpsHidComponent::publish_usb_state() {
   // ist der Zustand, den ohne Port-Power-Zyklus (Stufe 3) nichts mehr aufloest, und er
   // gehoert nach aussen sichtbar -- im letzten Ausfall hat genau diese Unterscheidung
   // gefehlt.
-  char suffix[96];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u%s",
+  //
+  // Zur Puffergroesse: der laengste Suffix ist
+  // " | conn=1 proto=1 rd=4294967295 det=4294967295 cyc=4294967295 rec=4/4294967295/4294967295/4294967295!"
+  // = 101 Zeichen plus Null.
+  char suffix[128];
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u/%u%s",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
            static_cast<unsigned>(read_failures_),
@@ -1059,6 +1284,7 @@ void UpsHidComponent::publish_usb_state() {
            static_cast<unsigned>(recovery_stage_),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE)].total_attempts),
+           static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE)].total_attempts),
            reopen_blocked_inflight_ ? "!" : "");
   const std::string state = reason + suffix;
 
@@ -1103,6 +1329,14 @@ void UpsHidComponent::publish_diagnostics() {
 #else
   publish(sensor_type::FREE_HEAP_INTERNAL, NAN);
 #endif
+
+  // Schritt 11 der Abfolge aus docs/hid-robustheit.md, Abschnitt 5: der Zaehler der
+  // gefahrenen Port-Power-Zyklen gehoert als Entity nach aussen. total_attempts wird nie
+  // zurueckgesetzt -- die Historie in Home Assistant beantwortet damit die Frage, ob das
+  // Geraet je zu diesem Mittel greifen musste und wie oft, auch ueber Neustarts hinweg.
+  publish(sensor_type::USB_RECOVERY_CYCLES,
+          static_cast<float>(recovery_[static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE)]
+                                 .total_attempts));
 #endif  // USE_SENSOR
 }
 

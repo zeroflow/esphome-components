@@ -134,6 +134,18 @@ namespace esphome
 
       // Configuration setters with validation
       void set_simulation_mode(bool simulation_mode) { simulation_mode_ = simulation_mode; }
+
+      // Schalter fuer Erholungsstufe 3 (Root-Port stromlos schalten). Standard ist aus,
+      // und das ist keine Vorsicht auf Verdacht: die Messungen M1 bis M3 aus
+      // docs/hid-robustheit.md, Abschnitt 8, sind noch nicht gemacht. Ob DISCONNINT auf
+      // dieser Hardware beim Loeschen von PRTPWR ueberhaupt feuert, belegt kein
+      // Datenblatt, sondern nur ein Kommentar von Espressif (hcd_dwc.c:1233). Faellt der
+      // Zyklus hier durch, laeuft er ins Leere -- und ein Erholungszyklus, der ins Leere
+      // laeuft, ist schlimmer als keiner, weil er das Neustart-Budget verbrennt.
+      //
+      // Ist der Schalter aus, wird der Zyklus nie ausgeloest; die Zustandsmaschine ist
+      // gebaut, aber schlafend.
+      void set_usb_recovery(bool usb_recovery) { usb_recovery_ = usb_recovery; }
       void set_usb_vendor_id(uint16_t vendor_id) { 
         usb_vendor_id_ = vendor_id; 
       }
@@ -211,6 +223,9 @@ namespace esphome
 
     protected:
       bool simulation_mode_{false};
+
+      // Siehe set_usb_recovery(). Aus, bis M1 bis M3 am Geraet gemessen sind.
+      bool usb_recovery_{false};
       uint16_t usb_vendor_id_{0};  // 0 means auto-detect
       uint16_t usb_product_id_{0}; // 0 means auto-detect
       uint32_t protocol_timeout_ms_{10000};
@@ -407,6 +422,15 @@ namespace esphome
       // solange liest dieser Poll nicht, damit der Loop-Task dem Transport nicht in den
       // Wechsel hineinredet und die Vorbedingung ueberhaupt erreichbar bleibt.
       bool poll_device_reopen();
+
+      // Erholungsstufe 3: prueft die Ausloeser und beauftragt den Transport, den
+      // Root-Port stromlos zu schalten und wieder einzuschalten. Auch hier laeuft kein
+      // einziger usb_host_*-Aufruf auf dem Loop-Task -- die gesamte Zustandsmaschine
+      // liegt im usb_lib_task, dieser Aufruf setzt nur die Flagge und weckt ihn.
+      void maybe_start_port_power_cycle();
+
+      // Holt das Ergebnis eines laufenden Zyklus ab. false heisst "laeuft noch".
+      bool poll_port_power_cycle();
 
       // Einen gescheiterten Erkennungsversuch verbuchen (Zaehler, Zeitstempel, ab der
       // Schwelle die Fehlermeldung nach aussen).
