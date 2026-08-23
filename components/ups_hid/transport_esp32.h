@@ -153,12 +153,22 @@ private:
     // Tick-Stempel, gegen den die Frist der laufenden Wartephase gerechnet wird. Nur im
     // usb_lib_task angefasst.
     TickType_t port_power_phase_start_{0};
-    // Wiederholungen des Einschaltens. _port_cmd_power_on() verlangt
+    // Versuche, den Port wieder einzuschalten. _port_cmd_power_on() verlangt
     // HCD_PORT_STATE_NOT_POWERED (hcd_dwc.c:1210-1223); steht der HCD-Port noch in
     // RECOVERY, kommt ESP_ERR_INVALID_STATE zurueck, ohne dass etwas passiert waere.
     // Ohne Wiederholung bliebe der Port dauerhaft stromlos -- die stille Falle des
-    // Einschaltens. Nur im usb_lib_task angefasst.
+    // Einschaltens.
+    //
+    // Der Zaehler begrenzt nichts, er dokumentiert nur: die Frist laeuft ueber
+    // port_power_phase_start_ in Wanduhrzeit, weil eine Schleifenrunde beliebig kurz
+    // sein kann. Nur im usb_lib_task angefasst.
     uint8_t port_power_on_attempts_{0};
+    // Tick-Stempel des letzten Einschaltversuchs. Er haelt den Abstand zwischen zwei
+    // Versuchen bei rund PORT_POWER_POLL_MS -- ohne ihn wuerde die Zustandsmaschine in
+    // genau den Runden, die *nicht* in den Timeout laufen (anliegendes Ereignis,
+    // Fehlerzweig), das Port-Kommando in einer Warteschleife absetzen. Nur im
+    // usb_lib_task angefasst.
+    TickType_t port_power_last_on_attempt_{0};
 
     // Error handling
     mutable std::mutex error_mutex_;

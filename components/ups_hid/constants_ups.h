@@ -75,8 +75,16 @@ namespace recovery {
     // Ausserhalb eines Zyklus bleibt es bei portMAX_DELAY.
     static constexpr uint32_t PORT_POWER_POLL_MS = 100;
 
-    // Hoechstzahl der Einschaltversuche (Schritt 8), also ~10 x PORT_POWER_POLL_MS.
-    static constexpr uint8_t PORT_POWER_ON_MAX_ATTEMPTS = 10;
+    // Frist fuer das Wiedereinschalten (Schritt 8): die Abfolge nennt "~10 x 100 ms".
+    //
+    // Gerechnet wird sie in Wanduhrzeit und *nicht* in Schleifenrunden. Eine Runde des
+    // usb_lib_task dauert nur dann rund PORT_POWER_POLL_MS, wenn wirklich nichts
+    // passiert; liegt ein Ereignis an oder kehrt handle_events() mit einem Fehler
+    // zurueck, kommt sie sofort wieder. Ein Rundenzaehler waere dann in Mikrosekunden
+    // verbraucht, das Einschalten haette faktisch einen einzigen Anlauf gehabt, und der
+    // Ausgang waere ein Geraeteneustart -- genau der stille Fehlausgang, gegen den
+    // Schritt 8 gebaut ist.
+    static constexpr uint32_t PORT_POWER_ON_RETRY_MS = 1000;
 
     // Frist auf die Neu-Enumeration nach dem Einschalten (Schritt 10). Espressifs
     // eigener Ablauf erwartet das Geraet binnen ~3 s zurueck; der Rest ist Luft fuer

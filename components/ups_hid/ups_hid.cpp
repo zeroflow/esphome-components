@@ -629,6 +629,12 @@ void UpsHidComponent::maybe_start_port_power_cycle() {
   // bis dahin laengst ueberholt.
   if (!transport_->request_port_power_cycle()) {
     ESP_LOGD(TAG, "Erholung Stufe 3 entfaellt: der Transport nimmt keinen Auftrag an");
+    // Auch der abgelehnte Anlauf stempelt die Sperrfrist. Ohne das wiederholte sich der
+    // Fehlversuch bei *jedem* Poll statt einmal je Sperrfrist -- und die haeufigsten
+    // Ablehnungsgruende (Tasks stehen nicht, ein Auftrag laeuft noch) aendern sich in
+    // Sekunden ohnehin nicht. recovery_stage_end() und nicht recovery_stage_begin():
+    // gezaehlt werden soll nur, was wirklich angelaufen ist.
+    recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
     return;
   }
 
@@ -706,10 +712,13 @@ bool UpsHidComponent::poll_port_power_cycle() {
       // damit auf dem Loop-Task -- aus einem USB-Task heraus liefe der Abbau der
       // Komponenten in genau den Tasks, die dabei abgebaut werden.
       //
-      // Eine Falschmeldung nach aussen entsteht dabei nicht: Stufe 3 laeuft fruehestens
-      // nach 150 s ohne einen einzigen erfolgreichen Read an, es gibt an dieser Stelle
-      // also keine frischen Statusdaten mehr, die ein echtes LB tragen koennten -- der
-      // NUT-Server meldet ueber die Alterspruefung ehrlich DATA-STALE.
+      // Eine Falschmeldung nach aussen entsteht dabei nicht. Die 150 s des ersten
+      // Ausloesers sind dabei nicht das Argument -- die anderen drei koennen frueher
+      // greifen. Massgeblich ist, dass jeder von ihnen Stufe 2 voraussetzt und die
+      // fruehestens nach 90 s ohne erfolgreichen Read anlaeuft: an dieser Stelle gibt es
+      // also in jedem Fall seit Minuten keine frischen Statusdaten mehr, die ein echtes
+      // LB tragen koennten -- der NUT-Server meldet ueber die Alterspruefung ehrlich
+      // DATA-STALE.
       //
       // ACHTUNG Task 7: die Selbstbegrenzung des automatischen Neustarts gehoert dorthin
       // (hoechstens zwei Neustarts mit 10 min Abstand, hoechstens drei je 24 h, gezaehlt

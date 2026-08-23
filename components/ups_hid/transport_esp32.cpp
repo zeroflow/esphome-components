@@ -1518,6 +1518,7 @@ void Esp32UsbTransport::service_port_power_cycle() {
                 ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 3: alle Geraete freigegeben, schalte ein");
                 port_power_phase_start_ = now;
                 port_power_on_attempts_ = 0;
+                port_power_last_on_attempt_ = 0;
                 port_power_stage_.store(PortPowerStage::WAIT_POWER_ON, std::memory_order_release);
                 return;
             }
@@ -1540,7 +1541,17 @@ void Esp32UsbTransport::service_port_power_cycle() {
             // in RECOVERY, kommt ESP_ERR_INVALID_STATE zurueck, ohne dass etwas
             // geschehen waere. Ohne Wiederholung bliebe der Port dauerhaft stromlos --
             // die stille Falle des Einschaltens.
+            //
+            // Abstand halten. Die Frist unten rechnet in Wanduhrzeit; ohne diesen
+            // Abstand wuerde sie in Runden, die sofort zurueckkehren, mit hunderten
+            // wirkungslosen Port-Kommandos gefuellt statt mit rund zehn.
+            if (port_power_on_attempts_ > 0 &&
+                (now - port_power_last_on_attempt_) < pdMS_TO_TICKS(recovery::PORT_POWER_POLL_MS)) {
+                return;
+            }
+
             port_power_on_attempts_++;
+            port_power_last_on_attempt_ = now;
             esp_err_t ret = usb_host_lib_set_root_port_power(true);
             if (ret == ESP_OK) {
                 ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 3: Root-Port wieder bestromt (Versuch %u), "
@@ -1552,19 +1563,29 @@ void Esp32UsbTransport::service_port_power_cycle() {
             }
 
             if (ret == ESP_ERR_INVALID_STATE &&
-                port_power_on_attempts_ < recovery::PORT_POWER_ON_MAX_ATTEMPTS) {
+                (now - port_power_phase_start_) < pdMS_TO_TICKS(recovery::PORT_POWER_ON_RETRY_MS)) {
                 // Die Port-Recovery ist noch nicht durch. Naechste Runde der
-                // Ereignisschleife, in PORT_POWER_POLL_MS.
+                // Ereignisschleife.
+                //
+                // Die Frist ist bewusst in Wanduhrzeit gerechnet und nicht in Runden:
+                // eine Runde dauert nur dann rund PORT_POWER_POLL_MS, wenn wirklich
+                // nichts passiert. Liegt ein Ereignis an oder kehrt handle_events() mit
+                // einem Fehler zurueck, kommt sie sofort wieder -- ein Rundenzaehler
+                // waere dann in Mikrosekunden verbraucht und das Einschalten haette
+                // faktisch nur einen einzigen Anlauf gehabt. port_power_on_attempts_
+                // zaehlt deshalb nur noch fuers Log mit.
                 ESP_LOGD(ESP32_USB_TAG, "Erholungsstufe 3: Einschalten noch nicht moeglich "
-                                        "(Versuch %u von %u)",
+                                        "(Versuch %u, noch %u ms Frist)",
                          static_cast<unsigned>(port_power_on_attempts_),
-                         static_cast<unsigned>(recovery::PORT_POWER_ON_MAX_ATTEMPTS));
+                         static_cast<unsigned>(recovery::PORT_POWER_ON_RETRY_MS -
+                                               pdTICKS_TO_MS(now - port_power_phase_start_)));
                 return;
             }
 
-            char grund[128];
+            char grund[144];
             snprintf(grund, sizeof(grund),
-                     "Einschalten des Root-Ports auch nach %u Versuchen fehlgeschlagen: %s",
+                     "Einschalten des Root-Ports auch nach %u ms und %u Versuchen fehlgeschlagen: %s",
+                     static_cast<unsigned>(pdTICKS_TO_MS(now - port_power_phase_start_)),
                      static_cast<unsigned>(port_power_on_attempts_), esp_err_to_name(ret));
             finish_port_power_cycle(PortPowerResult::REBOOT_REQUIRED, grund);
             return;
