@@ -21,6 +21,7 @@ from esphome.const import (
     UNIT_BYTES,
     CONF_STATE_CLASS,
     STATE_CLASS_MEASUREMENT,
+    STATE_CLASS_TOTAL_INCREASING,
 )
 
 
@@ -164,6 +165,14 @@ SENSOR_TYPES = {
     "free_heap_internal": {
         "unit": UNIT_BYTES,
         "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
+    # Schritt 11 der Rettungsmassnahme (docs/hid-robustheit.md, Abschnitt 5, "Stufe 3"):
+    # wie oft musste das Geraet den Root-Port stromlos schalten? total_increasing, weil
+    # der Zaehler ueber die Laufzeit nie zurueckgesetzt wird -- und weil die Historie in
+    # Home Assistant der einzige Ort ist, an dem er einen Neustart ueberlebt.
+    "usb_recovery_cycles": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
     },
 }

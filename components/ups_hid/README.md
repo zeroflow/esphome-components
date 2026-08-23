@@ -104,7 +104,41 @@ ups_hid:
   update_interval: 30s           # Polling interval (5s-60s)
   protocol: auto                 # Protocol: auto, apc, cyberpower, generic
   simulation_mode: false         # Testing without UPS hardware
+  usb_recovery: false            # Stufe 3 der Erholung: Root-Port stromlos schalten
 ```
+
+#### `usb_recovery` — Root-Port stromlos schalten (Standard: `false`)
+
+Schaltet die dritte und tiefste Stufe der Erholungsleiter frei. Sie schaltet den
+USB-Root-Port ab und wieder ein — die Software-Entsprechung des Umsteckens und der
+**einzige oeffentliche Weg**, einen dauerhaft eingereihten EP0-Transfer wieder
+loszuwerden: `usb_host_endpoint_halt()`, `_flush()` und `_clear()` lehnen
+Endpunktadresse 0 ausdruecklich ab (`usbh.c:197-207`).
+
+Die Stufen 1 (Protokoll neu erkennen) und 2 (Geraet schliessen und neu oeffnen) laufen
+unabhaengig von diesem Schalter und sind immer aktiv.
+
+**Warum der Standard `false` ist.** Die Messungen **M1 bis M3** aus
+`docs/hid-robustheit.md`, Abschnitt 8, sind noch nicht gemacht:
+
+| # | Frage | Was sie entscheidet |
+|---|---|---|
+| M1 | Feuert der Disconnect beim Abschalten auf dieser Hardware ueberhaupt? | Bleibt er aus, traegt die Massnahme nicht |
+| M2 | Kommt das Geraet nach dem Einschalten zurueck? | Wirksamkeit der Stufe |
+| M3 | Faellt VBUS wirklich nicht? | Ob die Geraeteseite mit zurueckgesetzt wird |
+
+Dass `DISCONNINT` beim Loeschen von `PRTPWR` feuert, belegt kein Datenblatt, sondern nur
+ein Kommentar von Espressif (`hcd_dwc.c:1233`). Und ohne `otg_io_conf` ist `PRTPWR` ein
+reines Registerbit ohne Ausgang (`usb_phy.c:129-131`) — VBUS faellt nicht, die Massnahme
+bildet nur die **Host-Haelfte** des Umsteckens nach.
+
+Faellt der Zyklus auf der eigenen Hardware durch, laeuft er ins Leere — und ein
+Erholungszyklus, der ins Leere laeuft, ist schlimmer als keiner: sein Fehlausgang ist ein
+Neustart. **Erst messen, dann einschalten.**
+
+Beobachtbar ist die Stufe ueber den Sensor `usb_recovery_cycles` (Zahl der gefahrenen
+Zyklen ueber die Laufzeit) und ueber das Feld `rec=<Stufe>/<Stufe 1>/<Stufe 2>/<Stufe 3>`
+im Textsensor `usb_state`.
 
 ### Platform Types
 
