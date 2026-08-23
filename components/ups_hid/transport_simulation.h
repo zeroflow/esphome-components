@@ -38,6 +38,7 @@ public:
                                   std::string& result) override;
     
     std::string get_last_error() const override;
+    std::string get_connection_reason() const override;
 
 private:
     bool connected_{false};

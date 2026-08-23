@@ -4,6 +4,7 @@
 #include "esphome/core/helpers.h"
 
 #include <atomic>
+#include <cstdio>
 
 #ifdef USE_ESP32
 
@@ -476,7 +477,17 @@ std::string Esp32UsbTransport::get_last_error() const {
     return last_error_;
 }
 
+std::string Esp32UsbTransport::get_connection_reason() const {
+    std::lock_guard<std::mutex> lock(reason_mutex_);
+    return connection_reason_;
+}
+
 // Private methods implementation
+
+void Esp32UsbTransport::set_connection_reason(const std::string& reason) {
+    std::lock_guard<std::mutex> lock(reason_mutex_);
+    connection_reason_ = reason;
+}
 
 void Esp32UsbTransport::set_last_error(const std::string& error) {
     std::lock_guard<std::mutex> lock(error_mutex_);
@@ -582,6 +593,7 @@ esp_err_t Esp32UsbTransport::find_and_open_device() {
         }
     } else {
         ESP_LOGI(ESP32_USB_TAG, "No existing USB devices found - waiting for connection events");
+        set_connection_reason(usb_reason::NO_DEVICE);
     }
     
     return ESP_OK;
@@ -767,6 +779,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     // Check if we already have a device connected
     if (device_.dev_hdl != nullptr) {
         ESP_LOGW(ESP32_USB_TAG, "Device already connected - skipping new device at address %d", dev_addr);
+        set_connection_reason(usb_reason::ALREADY_CONNECTED);
         return;
     }
     
@@ -774,6 +787,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     esp_err_t ret = usb_host_device_open(device_.client_hdl, dev_addr, &device_.dev_hdl);
     if (ret != ESP_OK) {
         ESP_LOGE(ESP32_USB_TAG, "Failed to open device at address %d: %s", dev_addr, esp_err_to_name(ret));
+        set_connection_reason(std::string(usb_reason::OPEN_FAILED) + ": " + esp_err_to_name(ret));
         return;
     }
     
@@ -784,6 +798,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     ret = usb_host_device_info(device_.dev_hdl, &dev_info);
     if (ret != ESP_OK) {
         ESP_LOGE(ESP32_USB_TAG, "Failed to get device info: %s", esp_err_to_name(ret));
+        set_connection_reason(std::string(usb_reason::INFO_FAILED) + ": " + esp_err_to_name(ret));
         usb_host_device_close(device_.client_hdl, device_.dev_hdl);
         device_.dev_hdl = nullptr;
         return;
@@ -812,13 +827,33 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
                 ret = find_endpoints();
                 if (ret == ESP_OK) {
                     connected_ = true;
+                    char reason[96];
+                    snprintf(reason, sizeof(reason), "%s (VID 0x%04X, PID 0x%04X)",
+                             usb_reason::CONNECTED, device_.vendor_id, device_.product_id);
+                    set_connection_reason(reason);
                     ESP_LOGI(ESP32_USB_TAG, "UPS device successfully configured and ready");
                     return;
                 }
+                // find_endpoints() hinterlaesst den Grund in last_error_.
+                ESP_LOGE(ESP32_USB_TAG, "Endpoint discovery failed: %s", get_last_error().c_str());
+                set_connection_reason(std::string(usb_reason::ENDPOINTS_FAILED) + ": " + get_last_error());
+            } else {
+                // claim_interface() hinterlaesst den Grund in last_error_.
+                ESP_LOGE(ESP32_USB_TAG, "HID interface claim failed: %s", get_last_error().c_str());
+                set_connection_reason(std::string(usb_reason::CLAIM_FAILED) + ": " + get_last_error());
             }
         } else {
             ESP_LOGW(ESP32_USB_TAG, "Connected device is not a HID device (class=0x%02X)", device_desc->bDeviceClass);
+            char reason[64];
+            snprintf(reason, sizeof(reason), "%s (class 0x%02X)",
+                     usb_reason::NOT_HID, device_desc->bDeviceClass);
+            set_connection_reason(reason);
         }
+    } else {
+        // Frueher der einzige voellig stumme Zweig: ohne Deskriptor fiel die
+        // Funktion direkt ins Aufraeumen und hinterliess keinerlei Spur.
+        ESP_LOGE(ESP32_USB_TAG, "Failed to get device descriptor: %s", esp_err_to_name(ret));
+        set_connection_reason(std::string(usb_reason::DESCRIPTOR_FAILED) + ": " + esp_err_to_name(ret));
     }
     
     // Clean up on failure
@@ -832,7 +867,14 @@ void Esp32UsbTransport::handle_device_gone(usb_device_handle_t dev_hdl) {
     std::lock_guard<std::mutex> lock(device_mutex_);
     
     if (device_.dev_hdl == dev_hdl) {
+        const bool was_connected = connected_.load();
         connected_ = false;
+
+        char reason[96];
+        snprintf(reason, sizeof(reason), "%s (VID 0x%04X, PID 0x%04X, %s)",
+                 usb_reason::DISCONNECTED, device_.vendor_id, device_.product_id,
+                 was_connected ? "was in use" : "was not yet ready");
+        set_connection_reason(reason);
         
         // Clean up device resources
         if (device_.dev_hdl) {

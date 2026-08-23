@@ -29,6 +29,8 @@ TEXT_SENSOR_TYPES = [
     "ups_mfr_date",
     "ups_firmware_aux",
     "ups_test_result",
+    # Zustand der USB-Verbindung im Klartext, inkl. Grund bei Fehlschlag.
+    "usb_state",
 ]
 
 

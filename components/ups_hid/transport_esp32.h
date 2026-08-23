@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transport_interface.h"
+#include "constants_ups.h"
 
 #ifdef USE_ESP32
 #include "usb/usb_host.h"
@@ -46,6 +47,7 @@ public:
                                   std::string& result) override;
     
     std::string get_last_error() const override;
+    std::string get_connection_reason() const override;
 
 private:
     // USB device structure
@@ -76,6 +78,11 @@ private:
     // Error handling
     mutable std::mutex error_mutex_;
     std::string last_error_;
+
+    // Grund des aktuellen Verbindungszustands. Eigenes Mutex, weil er auch aus
+    // dem usb_client_task heraus geschrieben wird, waehrend update() liest.
+    mutable std::mutex reason_mutex_;
+    std::string connection_reason_{usb_reason::INITIALIZING};
     
     // Private methods
     static void usb_lib_task(void* arg);
@@ -92,6 +99,7 @@ private:
     esp_err_t find_endpoints();
     
     void set_last_error(const std::string& error);
+    void set_connection_reason(const std::string& reason);
     esp_err_t submit_control_transfer(uint8_t bmRequestType, uint8_t bRequest,
                                     uint16_t wValue, uint16_t wIndex,
                                     uint8_t* data, size_t data_len,

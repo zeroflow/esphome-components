@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <string>
 #include <vector>
 #include <cstdint>
 #include <memory>
@@ -44,6 +45,12 @@ public:
     
     // Error information
     virtual std::string get_last_error() const = 0;
+
+    // Grund des aktuellen Verbindungszustands im Klartext (z. B. "Connected",
+    // "No device on bus", "HID interface claim failed"). Anders als
+    // get_last_error() ist das auch dann gesetzt, wenn gar keine Verbindung
+    // zustande kam, und beschreibt genau den Zweig, der dazu gefuehrt hat.
+    virtual std::string get_connection_reason() const = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

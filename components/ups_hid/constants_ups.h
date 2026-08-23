@@ -228,6 +228,27 @@ namespace text_sensor_type {
     static constexpr const char* UPS_MFR_DATE = "ups_mfr_date";
     static constexpr const char* BATTERY_TYPE = "battery_type";
     static constexpr const char* UPS_FIRMWARE_AUX = "ups_firmware_aux";
+    static constexpr const char* USB_STATE = "usb_state";
+}
+
+// ==================== USB Connection Reasons ====================
+// Grund des aktuellen USB-Zustands, im Klartext. Wird als text_sensor
+// "usb_state" veroeffentlicht -- auch und gerade dann, wenn KEINE Verbindung
+// steht. Ohne das sind alle Fehlerpfade aus handle_new_device() von aussen
+// ununterscheidbar: die Komponente meldet nur noch "waiting for device", und
+// der Grund steht ausschliesslich im Boot-Log, das nach einem Neustart weg ist.
+namespace usb_reason {
+    static constexpr const char* INITIALIZING = "Initializing USB host";
+    static constexpr const char* NO_DEVICE = "No device on bus";
+    static constexpr const char* OPEN_FAILED = "Open failed";
+    static constexpr const char* INFO_FAILED = "Device info failed";
+    static constexpr const char* DESCRIPTOR_FAILED = "Device descriptor read failed";
+    static constexpr const char* NOT_HID = "Not a HID device";
+    static constexpr const char* CLAIM_FAILED = "HID interface claim failed";
+    static constexpr const char* ENDPOINTS_FAILED = "Endpoint discovery failed";
+    static constexpr const char* CONNECTED = "Connected";
+    static constexpr const char* DISCONNECTED = "Device disconnected";
+    static constexpr const char* ALREADY_CONNECTED = "Another device ignored, already connected";
 }
 
 // ==================== Input Sensitivity Values ====================

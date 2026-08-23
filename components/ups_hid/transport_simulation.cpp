@@ -210,6 +210,12 @@ std::string SimulatedTransport::get_last_error() const {
     return last_error_;
 }
 
+std::string SimulatedTransport::get_connection_reason() const {
+    // Im Simulationsbetrieb haengt kein Bus dran; der Zustand ergibt sich
+    // allein daraus, ob initialize() gelaufen ist.
+    return is_connected() ? "Connected (simulation)" : "Simulation transport not initialized";
+}
+
 // Private methods
 
 void SimulatedTransport::update_simulation_data() {

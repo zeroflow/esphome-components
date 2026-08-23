@@ -36,9 +36,14 @@ void UpsHidComponent::setup() {
 }
 
 void UpsHidComponent::update() {
+  // Zuerst und bedingungslos: der USB-Zustand ist gerade dann die einzige
+  // Information, wenn unten sofort abgebrochen wird.
+  publish_usb_state();
+
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
-    ESP_LOGD(TAG, log_messages::WAITING_FOR_DEVICE);
+    ESP_LOGD(TAG, "%s (%s)", log_messages::WAITING_FOR_DEVICE,
+             transport_ ? transport_->get_connection_reason().c_str() : "no transport");
     return;
   }
   
@@ -266,6 +271,23 @@ bool UpsHidComponent::read_ups_data() {
   }
   
   return success;
+}
+
+void UpsHidComponent::publish_usb_state() {
+#ifdef USE_TEXT_SENSOR
+  auto it = text_sensors_.find(text_sensor_type::USB_STATE);
+  if (it == text_sensors_.end() || it->second == nullptr) {
+    return;  // Entity nicht konfiguriert -- nichts zu tun.
+  }
+
+  const std::string reason = transport_ ? transport_->get_connection_reason() : "No transport";
+
+  // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu
+  // in Log und Recorder, obwohl er sich ueber Stunden nicht bewegt.
+  if (!it->second->has_state() || it->second->state != reason) {
+    it->second->publish_state(reason);
+  }
+#endif
 }
 
 void UpsHidComponent::update_sensors() {
