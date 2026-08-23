@@ -87,8 +87,16 @@ private:
     // spaeter. Wird hier nur gesetzt -- gelesen und zurueckgesetzt wird es dort.
     std::atomic<bool> all_free_seen_{false};
     
-    // Buchfuehrung ueber eingereihte Control-Transfers. Hochgezaehlt nach
-    // erfolgreichem Submit, heruntergezaehlt im Completion-Callback.
+    // Buchfuehrung ueber eingereihte Control-Transfers. Hochgezaehlt *vor* dem
+    // Submit, heruntergezaehlt im Completion-Callback -- und auf dem Fehlerzweig des
+    // Submits wieder zurueckgenommen, weil dort kein Callback anlaeuft.
+    //
+    // Die Reihenfolge ist Absicht und darf nicht "aufgeraeumt" werden: erst nach dem
+    // Submit zu inkrementieren liesse ein Fenster offen, in dem der Transfer schon
+    // eingereiht ist, der Zaehler aber noch 0 meldet. Ein Leser duerfte darin
+    // schliessen und liefe in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058).
+    // So herum ist der Zaehler konservativ (nie zu niedrig) und die Vorbedingung
+    // inflight_control() == 0 ist belastbar.
     std::atomic<int> inflight_control_{0};
     
     // Error handling
