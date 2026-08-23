@@ -116,6 +116,28 @@ private:
     
     void handle_new_device(uint8_t dev_addr);
     void handle_device_gone(usb_device_handle_t dev_hdl);
+
+    // Interface freigeben und Geraet schliessen -- in genau dieser Reihenfolge und mit
+    // geprueften Rueckgaben. Die Abfolge stand dreimal wortgleich im Code
+    // (handle_device_gone(), der Fehlerpfad von handle_new_device(), teardown_usb_host());
+    // die Erholungsstufe 2 waere die vierte Kopie geworden. Genau diese Sorte Dopplung
+    // hat in handle_new_device() das fehlende usb_host_interface_release() so lange
+    // verdeckt.
+    //
+    // Erwartet device_mutex_ als gehalten -- sie schuetzt device_.dev_hdl gegen die
+    // Transferpfade, die sich das Handle unter derselben Sperre kopieren.
+    // release_interface == false ist fuer den Fall, dass der Claim gar nicht stand.
+    void release_and_close_device_locked(bool release_interface = true);
+
+    // Die am Bus enumerierten Geraete auflisten und handle_new_device() uebergeben.
+    // Zweite Haelfte der Erholungsstufe 2 und zugleich das, was beim Start einmal
+    // laeuft.
+    //
+    // Erwartet, dass device_mutex_ NICHT gehalten wird: handle_new_device() nimmt sie
+    // selbst, und sie ist nicht rekursiv (esp-idf pthread.c:650 legt fuer
+    // PTHREAD_MUTEX_NORMAL xSemaphoreCreateMutex() an; ein zweites Nehmen aus demselben
+    // Task blockiert mit portMAX_DELAY endgueltig).
+    esp_err_t open_enumerated_devices();
     
     esp_err_t setup_usb_host();
     esp_err_t teardown_usb_host();

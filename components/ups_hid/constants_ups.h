@@ -263,6 +263,7 @@ namespace usb_reason {
     static constexpr const char* CONNECTED = "Connected";
     static constexpr const char* DISCONNECTED = "Device disconnected";
     static constexpr const char* ALREADY_CONNECTED = "Another device ignored, already connected";
+    static constexpr const char* LIST_FAILED = "Device list unreadable";
 }
 
 // ==================== Input Sensitivity Values ====================

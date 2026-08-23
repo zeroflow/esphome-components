@@ -681,9 +681,7 @@ esp_err_t Esp32UsbTransport::teardown_usb_host() {
     // Release interface and device
     if (device_.dev_hdl) {
         ESP_LOGI(ESP32_USB_TAG, "Cleaning up device resources");
-        usb_host_interface_release(device_.client_hdl, device_.dev_hdl, device_.interface_num);
-        usb_host_device_close(device_.client_hdl, device_.dev_hdl);
-        device_.dev_hdl = nullptr;
+        release_and_close_device_locked();
     }
     
     if (device_.client_hdl) {
@@ -720,19 +718,12 @@ esp_err_t Esp32UsbTransport::find_and_open_device() {
     ESP_LOGI(ESP32_USB_TAG, "Performing immediate device enumeration check...");
     vTaskDelay(pdMS_TO_TICKS(100)); // Small delay for USB stack to stabilize
     
-    int num_dev = 10;
-    uint8_t dev_addr_list[10];
-    esp_err_t enum_ret = usb_host_device_addr_list_fill(num_dev, dev_addr_list, &num_dev);
-    if (enum_ret == ESP_OK && num_dev > 0) {
-        ESP_LOGI(ESP32_USB_TAG, "Found %d existing USB devices during initial enumeration:", num_dev);
-        for (int i = 0; i < num_dev; i++) {
-            ESP_LOGI(ESP32_USB_TAG, "  Attempting to handle existing device at address %d", dev_addr_list[i]);
-            handle_new_device(dev_addr_list[i]);
-        }
-    } else {
-        ESP_LOGI(ESP32_USB_TAG, "No existing USB devices found - waiting for connection events");
-        set_connection_reason(usb_reason::NO_DEVICE);
-    }
+    // Dieselben beiden Schritte, die die Erholungsstufe 2 spaeter noch einmal braucht.
+    // Die Rueckgabe wird hier bewusst nicht durchgereicht: "kein Geraet am Bus" ist beim
+    // Start kein Fehler, sondern der Normalfall -- das Geraet meldet sich dann ueber
+    // USB_HOST_CLIENT_EVENT_NEW_DEV. Der Grund steht im Klartext in
+    // get_connection_reason().
+    open_enumerated_devices();
     
     return ESP_OK;
 }
@@ -915,6 +906,61 @@ void Esp32UsbTransport::usb_client_event_callback(const usb_host_client_event_ms
     }
 }
 
+void Esp32UsbTransport::release_and_close_device_locked(bool release_interface) {
+    if (!device_.dev_hdl) {
+        return;
+    }
+
+    // Die Reihenfolge ist Pflicht und nicht Geschmackssache: usb_host_device_close()
+    // laeuft in ESP_ERR_INVALID_STATE, solange dieser Client noch ein Interface dieses
+    // Geraets haelt (usb_host.c:1030-1041). Das Geraet bliebe dann beim Client
+    // geoeffnet, waehrend wir sein Handle wegwerfen -- jedes spaetere
+    // usb_host_device_open() auf dieselbe Adresse scheitert danach dauerhaft
+    // (usb_host.c:1002-1006), und usb_host_client_deregister() ebenso.
+    if (release_interface) {
+        esp_err_t release_ret = usb_host_interface_release(device_.client_hdl, device_.dev_hdl,
+                                                           device_.interface_num);
+        if (release_ret != ESP_OK) {
+            ESP_LOGW(ESP32_USB_TAG, "Interface-Freigabe gescheitert: %s", esp_err_to_name(release_ret));
+        }
+    }
+
+    // Beide Rueckgaben werden geprueft und geloggt: dass sie frueher verworfen wurden,
+    // hat den fehlenden Release in handle_new_device() so lange verdeckt.
+    esp_err_t close_ret = usb_host_device_close(device_.client_hdl, device_.dev_hdl);
+    if (close_ret != ESP_OK) {
+        ESP_LOGW(ESP32_USB_TAG, "Geraet schliessen gescheitert: %s", esp_err_to_name(close_ret));
+    }
+
+    device_.dev_hdl = nullptr;
+}
+
+esp_err_t Esp32UsbTransport::open_enumerated_devices() {
+    int num_dev = 10;
+    uint8_t dev_addr_list[10];
+
+    esp_err_t ret = usb_host_device_addr_list_fill(num_dev, dev_addr_list, &num_dev);
+    if (ret != ESP_OK) {
+        ESP_LOGW(ESP32_USB_TAG, "Geraeteliste nicht lesbar: %s", esp_err_to_name(ret));
+        set_connection_reason(std::string(usb_reason::LIST_FAILED) + ": " + esp_err_to_name(ret));
+        return ret;
+    }
+
+    if (num_dev <= 0) {
+        ESP_LOGI(ESP32_USB_TAG, "No existing USB devices found - waiting for connection events");
+        set_connection_reason(usb_reason::NO_DEVICE);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    ESP_LOGI(ESP32_USB_TAG, "Found %d existing USB devices:", num_dev);
+    for (int i = 0; i < num_dev; i++) {
+        ESP_LOGI(ESP32_USB_TAG, "  Attempting to handle existing device at address %d", dev_addr_list[i]);
+        handle_new_device(dev_addr_list[i]);
+    }
+
+    return ESP_OK;
+}
+
 void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     ESP_LOGI(ESP32_USB_TAG, "Handling new USB device at address %d", dev_addr);
     
@@ -1005,28 +1051,9 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
         set_connection_reason(std::string(usb_reason::DESCRIPTOR_FAILED) + ": " + esp_err_to_name(ret));
     }
     
-    // Aufraeumen nach einem Fehlschlag. Scheiterte erst find_endpoints(), haelt der
-    // Client das Interface noch: usb_host_device_close() laeuft dann in
-    // ESP_ERR_INVALID_STATE (usb_host.c:1039-1041) und springt vor das Aufraeumen.
-    // Das Geraet bliebe beim Client geoeffnet, waehrend wir das Handle wegwerfen --
-    // jedes spaetere usb_host_device_open() auf dieselbe Adresse scheitert danach
-    // dauerhaft (usb_host.c:1002-1006), und usb_host_client_deregister() ebenso.
-    // Deshalb zuerst freigeben, so wie handle_device_gone() es bereits tut.
-    if (interface_claimed) {
-        esp_err_t release_ret = usb_host_interface_release(device_.client_hdl, device_.dev_hdl,
-                                                          device_.interface_num);
-        if (release_ret != ESP_OK) {
-            ESP_LOGW(ESP32_USB_TAG, "Interface release during cleanup failed: %s",
-                     esp_err_to_name(release_ret));
-        }
-    }
-    // Beide Rueckgaben werden geprueft und geloggt: dass sie frueher verworfen
-    // wurden, hat genau diesen Fehler so lange verdeckt.
-    esp_err_t close_ret = usb_host_device_close(device_.client_hdl, device_.dev_hdl);
-    if (close_ret != ESP_OK) {
-        ESP_LOGW(ESP32_USB_TAG, "Device close during cleanup failed: %s", esp_err_to_name(close_ret));
-    }
-    device_.dev_hdl = nullptr;
+    // Aufraeumen nach einem Fehlschlag. Freigeben nur, wenn der Claim wirklich stand;
+    // die Begruendung der Reihenfolge steht in release_and_close_device_locked().
+    release_and_close_device_locked(interface_claimed);
 }
 
 void Esp32UsbTransport::handle_device_gone(usb_device_handle_t dev_hdl) {
@@ -1045,11 +1072,7 @@ void Esp32UsbTransport::handle_device_gone(usb_device_handle_t dev_hdl) {
         set_connection_reason(reason);
         
         // Clean up device resources
-        if (device_.dev_hdl) {
-            usb_host_interface_release(device_.client_hdl, device_.dev_hdl, device_.interface_num);
-            usb_host_device_close(device_.client_hdl, device_.dev_hdl);
-            device_.dev_hdl = nullptr;
-        }
+        release_and_close_device_locked();
         
         // Reset device info
         device_.address = 0;
