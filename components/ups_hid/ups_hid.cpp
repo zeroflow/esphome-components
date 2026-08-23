@@ -253,30 +253,42 @@ bool UpsHidComponent::read_ups_data() {
     return false;
   }
   
-  std::lock_guard<std::mutex> lock(data_mutex_);
-  
   // Preserve the detected protocol before reset
-  DeviceInfo::DetectedProtocol current_protocol = ups_data_.device.detected_protocol;
-  
-  // Reset data before reading
-  ups_data_.reset();
-  
+  DeviceInfo::DetectedProtocol current_protocol;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    current_protocol = ups_data_.device.detected_protocol;
+  }
+
+  // Es wird in eine lokale Kopie gelesen statt in ups_data_. Frueher wurde ups_data_
+  // vor dem Lesen geleert; scheiterte der Zyklus, standen die Nichtdaten weiter drin
+  // und der NUT-Server las sie live als echte Werte. Jetzt bleiben bei Misserfolg die
+  // letzten guten Daten stehen -- ihr Alter meldet millis_since_last_read().
+  // Ein frisch angelegtes UpsData ist mit dem Ergebnis von reset() identisch, weil
+  // jedes reset() die Komponente auf ihren Default-Zustand zurueckdreht.
+  UpsData fresh_data;
+
   // Restore the detected protocol after reset
-  ups_data_.device.detected_protocol = current_protocol;
+  fresh_data.device.detected_protocol = current_protocol;
 
   // The USB IDs come from the transport, not from a protocol report, so they
   // have to be restored after every reset. Without this the fields stayed 0
   // and consumers such as the NUT server could not report ups.vendorid /
   // ups.productid even though the values were known all along.
   if (transport_) {
-    ups_data_.device.usb_vendor_id = transport_->get_vendor_id();
-    ups_data_.device.usb_product_id = transport_->get_product_id();
+    fresh_data.device.usb_vendor_id = transport_->get_vendor_id();
+    fresh_data.device.usb_product_id = transport_->get_product_id();
   }
   
   // Read data through protocol
-  bool success = active_protocol_->read_data(ups_data_);
+  // Die Sperre wird hier bewusst nicht gehalten: read_data() haengt am USB-Bus und
+  // wuerde die Sensorpfade ueber die gesamte Lesedauer blockieren.
+  bool success = active_protocol_->read_data(fresh_data);
   
   if (success) {
+    // Nur bei Erfolg uebernehmen -- das ist der Kern dieser Aenderung.
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    ups_data_ = fresh_data;
     ESP_LOGV(TAG, "Successfully read UPS data");
   } else {
     ESP_LOGW(TAG, "Failed to read UPS data via protocol");
