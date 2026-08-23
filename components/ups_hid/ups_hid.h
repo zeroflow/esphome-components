@@ -105,9 +105,12 @@ namespace esphome
     //   hoechstens ein Zyklus je 10 min, Stufe 4 hoechstens zwei Neustarts mit 10 min
     //   Abstand.
     //
-    // Fuer Stufe 4 ist dieser Eintrag allerdings nur die *innere* Schranke: er liegt im
-    // RAM und ueberlebt den Neustart nicht, den die Stufe ausloest. Die tragende
-    // Begrenzung ist RebootBudget im NVS; siehe dort.
+    // Fuer Stufe 4 ist dieser Eintrag die *innere* Schranke und ausdruecklich nicht die
+    // tragende: er liegt im RAM und ueberlebt den Neustart nicht, den die Stufe
+    // ausloest. Gelesen wird er trotzdem -- maybe_start_reboot() prueft
+    // recovery_stage_due(REBOOT) wie jede andere Stufe --, damit hier keine Zeile steht,
+    // die wie eine geltende Regel aussieht und keine ist. Die Begrenzung, auf die es
+    // ankommt, ist RebootBudget im NVS; siehe dort.
     static constexpr RecoveryPolicy RECOVERY_POLICY[RECOVERY_STAGE_COUNT] = {
         {0, 0, 0},                     // NONE -- Platzhalter, nie benutzt
         {60000, 2, 600000},            // REDETECT_PROTOCOL
@@ -503,10 +506,20 @@ namespace esphome
       // Budget aus dem NVS holen. In setup(), vor allem anderen: ohne das Budget darf
       // Stufe 4 nicht anlaufen, und ein nicht geladenes Budget saehe aus wie ein volles.
       void load_reboot_budget();
-      // Budget zurueckschreiben. Schreibt nur bei echter Aenderung und laesst den
-      // Aufrufer entscheiden, ob sofort nach NVS durchgeschrieben wird (vor einem
-      // Neustart: ja -- danach gibt es keinen Aufrufer mehr, der es nachholen koennte).
-      void save_reboot_budget(bool sofort_schreiben);
+      // Ein Budget ablegen. Der Aufrufer entscheidet, ob sofort nach NVS durchgeschrieben
+      // wird (vor einem Neustart: ja -- danach gibt es keinen Aufrufer mehr, der es
+      // nachholen koennte).
+      //
+      // Der Rueckgabewert ist nicht schmueckendes Beiwerk: false heisst, die
+      // Selbstbegrenzung kann sich selbst nicht mehr garantieren. Vor einem Neustart ist
+      // das ein Abbruchgrund -- ein Begrenzer, der bei eigenem Versagen durchlaesst, ist
+      // keiner, und das Ergebnis waere genau die Bootschleife, gegen die Stufe 4 gebaut
+      // ist.
+      bool persist_reboot_budget(const RebootBudget &budget, bool sofort_schreiben);
+      // Bequemlichkeit fuer die unkritischen Aufrufer: legt reboot_budget_ ab, ohne
+      // durchzuschreiben. Ein Fehlschlag ist dort folgenlos -- das Budget waere beim
+      // naechsten Start zu klein und nicht zu gross.
+      void save_reboot_budget();
       // Aufsummierte Laufzeit im laufenden 24-h-Fenster; rollt das Fenster weiter, wenn
       // es abgelaufen ist.
       uint32_t reboot_window_elapsed_ms();

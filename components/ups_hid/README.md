@@ -195,7 +195,7 @@ rekonstruieren, das nach dem Neustart weg war — genau das soll nicht wieder pa
 | `usb_recovery_cycles` | `sensor` | Wie oft Stufe 3 den Root-Port stromlos geschaltet hat |
 | `usb_recovery_reboots` | `sensor` | Wie oft sich die Bruecke selbst neu gestartet hat. Der einzige Zaehler der Komponente aus dem NVS — ein Zaehler im RAM koennte genau dieses Ereignis nicht zaehlen |
 | `seconds_since_last_read` | `sensor` | Alter des letzten erfolgreichen Lesezyklus. Die Zeitachse, auf der sich alles andere auf ein Ereignis beziehen laesst |
-| `usb_devices` | `sensor` | Fuehrt der Host-Stack das Geraet noch? (Messung M8) |
+| `usb_devices` | `sensor` | Fuehrt der Host-Stack das Geraet noch? (Messung M8). Erhoben wird der Wert im `usb_client_task`, der Loop-Task liest nur einen zwischengespeicherten Stand — `usb_host_lib_info()` nimmt `mux_lock` mit `portMAX_DELAY`, und diese Sperre wird andernorts ueber einen unbegrenzten Wartepunkt gehalten. Unbekannt (`NAN`) heisst deshalb auch: der `usb_client_task` frischt nicht mehr auf |
 | `free_heap_internal` | `sensor` | Stufen von rund 300 B je versuchtem Report belegen haengende Transfers (Messung M6) |
 
 ### Platform Types

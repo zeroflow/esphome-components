@@ -189,33 +189,58 @@ SENSOR_TYPES = {
 }
 
 
+# Jede Vorgabe aus SENSOR_TYPES geht durch denselben Validator, den auch das Schema fuer
+# diesen Schluessel benutzt -- und die Validatoren kommen aus der sensor-Komponente
+# selbst, nicht aus einer eigenen Nachbildung, die neben ihr veralten wuerde.
+#
+# Warum das noetig ist: _apply_type_defaults() laeuft in cv.All(schema, ...) *nach* dem
+# Schema. Ein hier roh eingesetzter Wert kommt an keiner Pruefung mehr vorbei. Bei einem
+# Enum-Schluessel ist das kein Schoenheitsfehler, sondern ein Uebersetzungsfehler: die
+# Codegenerierung ruft dann set_state_class("measurement") mit einem const char* statt
+# mit sensor::StateClass, und die erzeugte main.cpp baut nicht mehr. Und er bleibt
+# latent, bis zum ersten Mal eine YAML einen Typ mit dieser Vorgabe benutzt -- genau so
+# ist er hier monatelang unbemerkt geblieben.
+_TYPE_DEFAULT_KEYS = {
+    "unit": (CONF_UNIT_OF_MEASUREMENT, sensor.validate_unit_of_measurement),
+    "device_class": (CONF_DEVICE_CLASS, sensor.validate_device_class),
+    "state_class": (CONF_STATE_CLASS, sensor.validate_state_class),
+    "accuracy_decimals": (CONF_ACCURACY_DECIMALS, sensor.validate_accuracy_decimals),
+}
+
+# Selbsttest beim Laden der Komponente: wer SENSOR_TYPES einen Vorgabeschluessel gibt,
+# ohne ihn oben einzutragen, faellt sofort und laut auf die Nase statt spaeter und still
+# im C++-Uebersetzer. Das ist der eigentliche Riegel -- ein weiterer Enum-Schluessel
+# (etwa entity_category) kann den alten Fehler nicht mehr zurueckbringen.
+for _ups_type, _ups_defaults in SENSOR_TYPES.items():
+    for _ups_key in _ups_defaults:
+        if _ups_key not in _TYPE_DEFAULT_KEYS:
+            raise ValueError(
+                f"ups_hid/sensor.py: SENSOR_TYPES['{_ups_type}'] fuehrt die Vorgabe "
+                f"'{_ups_key}', fuer die es in _TYPE_DEFAULT_KEYS keinen Validator gibt. "
+                f"Trag ihn dort ein -- eine Vorgabe ohne Validator landet ungeprueft in "
+                f"der Codegenerierung."
+            )
+
+
 def _apply_type_defaults(config):
     """Fill unit/device_class/state_class/accuracy from SENSOR_TYPES unless the user set them.
 
     ESPHome removed the runtime setters set_unit_of_measurement()/set_device_class()
     from sensor::Sensor; entity metadata is applied at code generation time from the
     validated config. The defaults therefore have to land in the config, not in a
-    cg.add() call.
+    cg.add() call -- and they have to land there validated, see _TYPE_DEFAULT_KEYS.
     """
     type_defaults = SENSOR_TYPES.get(config[CONF_TYPE], {})
 
-    if CONF_UNIT_OF_MEASUREMENT not in config and "unit" in type_defaults:
-        config[CONF_UNIT_OF_MEASUREMENT] = type_defaults["unit"]
-    if CONF_DEVICE_CLASS not in config and "device_class" in type_defaults:
-        config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
-    if CONF_STATE_CLASS not in config and "state_class" in type_defaults:
-        # Ueber den Validator der sensor-Komponente und nicht als roher String. Diese
-        # Funktion laeuft *nach* dem Schema, der Wert kommt also an keinem Validator mehr
-        # vorbei -- die Codegenerierung ruft dann set_state_class("measurement") mit einem
-        # const char* statt mit sensor::StateClass, und das uebersetzt nicht. Aufgefallen
-        # ist es erst, als die Diagnose-Entities zum ersten Mal in einer YAML standen:
-        # solange kein Typ mit state_class-Vorgabe instanziiert wurde, war der Fehler
-        # latent. unit und device_class sind davon nicht betroffen, die sind Strings.
-        config[CONF_STATE_CLASS] = sensor.validate_state_class(
-            type_defaults["state_class"]
-        )
+    for name, value in type_defaults.items():
+        key, validator = _TYPE_DEFAULT_KEYS[name]
+        if key not in config:
+            config[key] = validator(value)
+
+    # accuracy_decimals ist die einzige Vorgabe, die auch dann einen Wert bekommt, wenn
+    # der Typ keinen nennt. Bestandsverhalten, an dem die Entities haengen.
     if CONF_ACCURACY_DECIMALS not in config:
-        config[CONF_ACCURACY_DECIMALS] = type_defaults.get("accuracy_decimals", 1)
+        config[CONF_ACCURACY_DECIMALS] = _TYPE_DEFAULT_KEYS["accuracy_decimals"][1](1)
 
     return config
 

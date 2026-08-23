@@ -111,6 +111,28 @@ private:
     // der Erholungszyklus laeuft aber ueber mehrere Durchlaeufe und braucht es
     // spaeter. Wird hier nur gesetzt -- gelesen und zurueckgesetzt wird es dort.
     std::atomic<bool> all_free_seen_{false};
+
+    // Zwischengespeicherte Geraetezahl des Host-Stacks, gepflegt vom usb_client_task.
+    //
+    // Sie liegt hier und wird nicht mehr auf dem Loop-Task erhoben, weil
+    // usb_host_lib_info() ueber usbh_devs_num() mux_lock mit portMAX_DELAY nimmt
+    // (usbh.c:796) -- und dieselbe Sperre wird an anderer Stelle ueber einen
+    // unbegrenzten Wartepunkt gehalten: handle_epn_halt_flush() (usbh.c:523-534) haelt
+    // sie ueber hcd_pipe_command(HALT), und dessen _pipe_cmd_halt() wartet in
+    // _internal_pipe_event_wait() mit ulTaskNotifyTake(portMAX_DELAY)
+    // (hcd_dwc.c:1785 -> :710-723). Der Loop-Task ist beim Task-Watchdog angemeldet
+    // (5 s, PANIC=y) -- eine Watchdog-Panik dort ist ein Neustart, der an der
+    // Selbstbegrenzung der Erholungsstufe 4 vorbeigeht, weil er kein safe_reboot() ist
+    // und in keinem Budget zaehlt. Genau die Bootschleife also, gegen die Stufe 4
+    // gebaut ist.
+    //
+    // Der Wert ist reine Diagnose: keine Entscheidung der Erholungsleiter haengt an ihm.
+    // Die eine Vorbedingung, die wirklich zaehlt (genau ein enumeriertes Geraet vor dem
+    // Abschalten), erhebt der usb_lib_task unmittelbar davor selbst und direkt.
+    std::atomic<int> device_count_cached_{-1};
+    // Tick-Stempel der letzten Auffrischung; 0 heisst "noch nie". Ohne ihn waere ein
+    // stehengebliebener Zaehlerstand von einem gueltigen nicht zu unterscheiden.
+    std::atomic<TickType_t> device_count_stamp_{0};
     
     // Buchfuehrung ueber eingereihte Control-Transfers. Hochgezaehlt, *bevor* der
     // Aufrufer device_.dev_hdl unter device_mutex_ kopiert (ControlTransferReservation),
@@ -216,6 +238,13 @@ private:
     // abgearbeiteten Endpunkt-Ereignissen zusaetzlich vTaskDelay(10) ein
     // (usb_host.c:1490-1494).
     void service_reopen_request();
+
+    // Frischt device_count_cached_ auf. Gehoert ausschliesslich in den usb_client_task:
+    // usb_host_lib_info() nimmt mux_lock mit portMAX_DELAY, und diese Sperre wird an
+    // anderer Stelle ueber einen unbegrenzten Wartepunkt gehalten (siehe
+    // device_count_cached_). Auf dem Loop-Task waere das ein Griff nach dem
+    // Task-Watchdog; hier ist es hoechstens eine Verzoegerung ohne Folgen.
+    void refresh_device_count();
 
     // Ein Schritt der Zustandsmaschine des Port-Power-Zyklus (Erholungsstufe 3).
     // Gehoert ausschliesslich in den usb_lib_task und dort unmittelbar hinter die

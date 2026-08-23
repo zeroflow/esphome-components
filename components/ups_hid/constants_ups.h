@@ -24,6 +24,15 @@ namespace timing {
     static constexpr uint32_t USB_CONTROL_TRANSFER_TIMEOUT_MS = 1000;  // 1 second
     static constexpr uint32_t USB_SEMAPHORE_TIMEOUT_MS = 1000;         // 1 second  
     static constexpr uint32_t USB_CLIENT_EVENT_TIMEOUT_MS = 100;       // 100ms for event polling
+
+    // So alt darf der zwischengespeicherte Stand von usb_host_lib_info() hoechstens
+    // sein, bevor device_count() ehrlich "unbekannt" (-1) meldet.
+    //
+    // Der usb_client_task frischt ihn in jedem Durchlauf auf, also rund alle 110 ms.
+    // Braucht er dafuer laenger als das Vielfache hier, haengt er selbst -- und genau
+    // das ist eine Aussage, die nach aussen gehoert: ein veralteter Zahlenwert saehe aus
+    // wie eine Messung, "unbekannt" sieht aus wie der Ausfall, der es ist.
+    static constexpr uint32_t DEVICE_COUNT_MAX_AGE_MS = 5000;
 }
 
 // ==================== Erholung nach einem USB-Ausfall ====================

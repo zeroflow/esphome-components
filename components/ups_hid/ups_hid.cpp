@@ -813,7 +813,7 @@ uint32_t UpsHidComponent::reboot_window_elapsed_ms() {
     // Eine Ablehnung, die nur am abgelaufenen Fenster hing, gilt nicht mehr. Steht die
     // Serie je Ausfall noch, setzt die naechste Ablehnung das Kennzeichen sofort wieder.
     reboot_budget_.given_up = 0;
-    save_reboot_budget(false);
+    save_reboot_budget();
   }
   reboot_window_base_ms_ = millis();
   return 0;
@@ -952,6 +952,16 @@ void UpsHidComponent::maybe_start_reboot() {
     return;
   }
 
+  // Die innere, RAM-seitige Schranke: dieselbe Sperrfrist-Buchfuehrung wie bei jeder
+  // anderen Stufe (RECOVERY_POLICY[REBOOT]). Sie ueberlebt den Neustart nicht und ist
+  // deshalb nicht die tragende Begrenzung -- die liegt im NVS --, aber sie wird
+  // ausgewertet: eine Zeile in RECOVERY_POLICY, die wie eine geltende Regel aussieht und
+  // keine ist, waere schlimmer als keine. Innerhalb eines Boots deckelt sie zusaetzlich
+  // auf einen Anlauf je 10 min. Stumm wie bei den anderen Stufen.
+  if (!recovery_stage_due(RecoveryStage::REBOOT)) {
+    return;
+  }
+
   const char *ausloeser =
       by_stage3 ? (reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg")
                 : (by_stuck ? "Stufe 3 sitzt im Transport fest"
@@ -993,7 +1003,7 @@ void UpsHidComponent::maybe_start_reboot() {
     // unterscheiden, ob die Erholung noch arbeitet oder laengst aufgegeben hat.
     if (reboot_budget_.given_up == 0) {
       reboot_budget_.given_up = 1;
-      save_reboot_budget(false);
+      save_reboot_budget();
     }
     if (reboot_blocked_logged_ != grund) {
       reboot_blocked_logged_ = grund;
@@ -1005,22 +1015,52 @@ void UpsHidComponent::maybe_start_reboot() {
     return;
   }
 
-  // ---- Ab hier wird wirklich neu gestartet ----
-  recovery_stage_begin(RecoveryStage::REBOOT);
-
+  // ---- Ab hier wird neu gestartet, sofern sich der Neustart buchen laesst ----
+  //
+  // Die Buchfuehrung wird in einer *Kopie* fortgeschrieben und erst uebernommen, wenn
+  // sie wirklich im NVS steht. Sonst gaebe es einen Pfad, auf dem der Zaehler nur im RAM
+  // steigt, der Neustart aber trotzdem stattfindet -- und nach dem Neustart waere das
+  // alte Budget zurueck. Das ist die Drei-Minuten-Bootschleife, gegen die diese Stufe
+  // gebaut ist, nur mit einem Umweg.
+  //
   // Die bis hierher aufgelaufene Laufzeit des Fensters *vor* den Zaehlern lesen. Der
   // Aufruf rollt das Fenster gegebenenfalls weiter und setzt window_count dabei auf 0 --
   // umgekehrte Reihenfolge, und ein Fenster, das genau zwischen den beiden Zeilen
   // ablaeuft, verschluckte den gerade gebuchten Neustart.
   const uint32_t fenster_ms = reboot_window_elapsed_ms();
-  reboot_budget_.consecutive++;
-  reboot_budget_.window_count++;
-  reboot_budget_.total++;
-  reboot_budget_.given_up = 0;
+  RebootBudget neu = reboot_budget_;
+  neu.consecutive++;
+  neu.window_count++;
+  neu.total++;
+  neu.given_up = 0;
   // Nach dem Neustart faengt millis() bei 0 an; das Fenster rechnet dann von diesem
   // Stand aus weiter.
-  reboot_budget_.window_ms = fenster_ms;
-  build_recovery_evidence(ausloeser, reboot_budget_.reason, sizeof(reboot_budget_.reason));
+  neu.window_ms = fenster_ms;
+  build_recovery_evidence(ausloeser, neu.reason, sizeof(neu.reason));
+
+  // Erst buchen, dann neu starten -- und bei Misserfolg gar nicht.
+  //
+  // Ein Begrenzer, der bei eigenem Versagen durchlaesst, ist keiner. Scheitert das
+  // Schreiben, ist der naechste Start wieder ein Start mit vollem Budget, und der
+  // Ausfall besteht ja fort: das ergaebe die Bootschleife unmittelbar. Ein Ausfall des
+  // NVS ist zudem selbst ein Grund, dem Geraet keinen Selbstneustart mehr zuzutrauen.
+  if (!persist_reboot_budget(neu, true)) {
+    const char *grund = "das Neustart-Budget liess sich nicht ins NVS schreiben -- ohne "
+                        "belastbare Buchfuehrung wird nicht neu gestartet";
+    // Nur im RAM: die Entity soll es sagen, auch wenn das Ablegen gerade nicht geht.
+    reboot_budget_.given_up = 1;
+    if (reboot_blocked_logged_ != grund) {
+      reboot_blocked_logged_ = grund;
+      ESP_LOGE(TAG, "Erholung Stufe 4 abgebrochen (%s): %s", ausloeser, grund);
+      // Der Zustand geht wenigstens nach aussen -- er ist hier sogar wichtiger als
+      // sonst, weil ihn kein Neustart und kein NVS mehr weitertraegt.
+      ESP_LOGE(TAG, "  Zustand: %s", neu.reason);
+      publish_recovery_state();
+    }
+    return;
+  }
+  reboot_budget_ = neu;
+  recovery_stage_begin(RecoveryStage::REBOOT);
 
   // ---- Beweissicherung ----
   //
@@ -1046,10 +1086,9 @@ void UpsHidComponent::maybe_start_reboot() {
            reopen_blocked_inflight_ ? "ja" : "nein",
            last_good_protocol_name_.empty() ? "keins" : last_good_protocol_name_.c_str());
 
-  // Das Budget zuerst und sofort ins NVS: danach gibt es keinen Aufrufer mehr, der es
-  // nachholen koennte, und ein Budget, das der Neustart mitnimmt, begrenzt nichts.
-  save_reboot_budget(true);
-
+  // Das Budget steht bereits im NVS -- es zu schreiben war die Bedingung dafuer,
+  // ueberhaupt hierherzukommen.
+  //
   // Danach die Entities. Sie gehen ueber die API hinaus, solange safe_reboot() die
   // Verbindungen geordnet abbaut; sicher ist aber nur der Weg ueber das NVS, und der
   // laeuft nach dem Boot ueber publish_recovery_state() erneut.
@@ -1101,23 +1140,41 @@ void UpsHidComponent::load_reboot_budget() {
   }
 }
 
-void UpsHidComponent::save_reboot_budget(bool sofort_schreiben) {
-  reboot_budget_.magic = REBOOT_BUDGET_MAGIC;
-  if (!reboot_budget_pref_.save(&reboot_budget_)) {
+bool UpsHidComponent::persist_reboot_budget(const RebootBudget &budget, bool sofort_schreiben) {
+  RebootBudget ablage = budget;
+  ablage.magic = REBOOT_BUDGET_MAGIC;
+
+  if (!reboot_budget_pref_.save(&ablage)) {
     ESP_LOGE(TAG, "Erholung Stufe 4: das Neustart-Budget liess sich nicht ablegen -- die "
                   "Selbstbegrenzung ueberlebt den naechsten Neustart dann nicht");
-    return;
+    return false;
   }
   if (!sofort_schreiben) {
-    return;
+    return true;
   }
+
   // ESPHome sammelt Preferences im RAM und schreibt sie im Minutentakt oder beim
   // Herunterfahren (components/preferences/syncer.h). Vor einem Neustart wird darauf
   // nicht vertraut: genau dieses Budget begrenzt den Neustart, und ein Budget, das der
   // Neustart mitnimmt, begrenzt gar nichts.
+  //
+  // Ein gescheitertes sync() ist ausdruecklich ein Misserfolg und keine Warnung:
+  // ESP32Preferences::sync() leert die Warteschlange auch im Fehlerfall, der Eintrag ist
+  // danach also weg. Ob er im Flash gelandet ist, weiss hier niemand mehr -- und wer es
+  // nicht weiss, darf nicht neu starten.
   if (!global_preferences->sync()) {
     ESP_LOGE(TAG, "Erholung Stufe 4: das Neustart-Budget liess sich nicht ins NVS schreiben");
+    return false;
   }
+  return true;
+}
+
+void UpsHidComponent::save_reboot_budget() {
+  // Ohne Durchschreiben, und der Rueckgabewert wird bewusst verworfen: an den
+  // unkritischen Stellen (erfolgreicher Read, Fensterwechsel, "aufgegeben") ist ein
+  // Fehlschlag folgenlos -- das Budget waere beim naechsten Start zu klein und nicht zu
+  // gross. Geloggt hat persist_reboot_budget() ihn ohnehin.
+  (void) persist_reboot_budget(reboot_budget_, false);
 }
 
 void UpsHidComponent::publish_recovery_state() {
@@ -1450,7 +1507,7 @@ void UpsHidComponent::recovery_reset() {
     // jedem erfolgreichen Lesezyklus. Der Minutentakt des Preferences-Syncers genuegt
     // hier -- geht diese Aenderung bei einem Stromausfall verloren, ist das Budget beim
     // naechsten Start zu klein und nicht zu gross.
-    save_reboot_budget(false);
+    save_reboot_budget();
   }
 }
 
@@ -1702,14 +1759,15 @@ void UpsHidComponent::publish_usb_state() {
   // die Information, die im letzten Ausfall gefehlt hat.
   //
   // conn meldet bewusst den Transportzustand und nicht das Mitglied connected_.
-  // connected_ wird genau einmal beschrieben, unmittelbar nach transport_->initialize()
-  // (initialize_transport()) -- und das kehrt zurueck, *bevor* der Bus enumeriert ist
-  // (transport_esp32.cpp, Esp32UsbTransport::initialize()); true wird der Zustand im
-  // Transport erst spaeter aus dem Client-Task heraus. connected_ ist damit kein
-  // ungesetztes Feld, sondern ein veralteter Altwert aus der Sekunde vor der
-  // Enumeration, und er wird danach nie wieder nachgefuehrt. is_connected() des
-  // Transports ist die Bedingung, an der update() oben tatsaechlich abbiegt -- und nur
-  // die beantwortet M5.
+  // connected_ wird im Betrieb genau einmal beschrieben, unmittelbar nach
+  // transport_->initialize() (initialize_transport()) -- und das kehrt zurueck, *bevor*
+  // der Bus enumeriert ist (transport_esp32.cpp, Esp32UsbTransport::initialize()); true
+  // wird der Zustand im Transport erst spaeter aus dem Client-Task heraus. connected_
+  // ist damit kein ungesetztes Feld, sondern ein veralteter Altwert aus der Sekunde vor
+  // der Enumeration, und er wird danach nie wieder nachgefuehrt. Die einzige weitere
+  // Zuweisung steht in cleanup(), und cleanup() hat im ganzen Projekt keinen Aufrufer.
+  // is_connected() des Transports ist die Bedingung, an der update() oben tatsaechlich
+  // abbiegt -- und nur die beantwortet M5.
   // rd und det sind die beiden getrennten Fehlerzaehler: rd zaehlt gescheiterte
   // Lesezyklen, det gescheiterte Protokollerkennungen. Getrennt, weil beide Arten
   // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
@@ -1767,7 +1825,8 @@ void UpsHidComponent::publish_diagnostics() {
   };
 
   // Alter des letzten erfolgreichen Lesezyklus. Kein Saegezahn: publish_diagnostics()
-  // laeuft als erstes in update() und damit *vor* dem Lesen, der veroeffentlichte Wert
+  // laeuft ganz am Anfang von update() (als zweites, direkt hinter publish_usb_state())
+  // und damit *vor* dem Lesen, der veroeffentlichte Wert
   // ist also immer der von unmittelbar vor dem naechsten Read. Im Normalbetrieb ist das
   // eine nahezu konstante Linie knapp unter update_interval, die nie 0 erreicht. Was den
   // Wert brauchbar macht, ist der Ausfall: dann wird daraus eine gerade Rampe, an der

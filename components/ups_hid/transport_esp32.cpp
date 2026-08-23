@@ -216,24 +216,63 @@ bool Esp32UsbTransport::is_connected() const {
 }
 
 int Esp32UsbTransport::device_count() const {
+    // Hier laeuft kein einziger usb_host_*-Aufruf mehr, und das ist der Kern der
+    // Sache: diese Funktion wird bei *jedem* Poll vom Loop-Task gerufen, und der ist
+    // beim Task-Watchdog angemeldet (5 s, PANIC=y).
+    //
+    // usb_host_lib_info() ist nicht sperrfrei -- es geht ueber usbh_devs_num() und
+    // nimmt dort mux_lock mit portMAX_DELAY (usbh.c:796). Und diese Sperre wird
+    // andernorts ueber einen *unbegrenzten Wartepunkt* gehalten:
+    // handle_epn_halt_flush() (usbh.c:523-534) nimmt sie und ruft darunter
+    // hcd_pipe_command(HALT); dessen _pipe_cmd_halt() wartet in
+    // _internal_pipe_event_wait() mit ulTaskNotifyTake(pdTRUE, portMAX_DELAY) auf die
+    // Bestaetigung des Kanals (hcd_dwc.c:1785 -> :710-723). Bleibt die aus -- der
+    // verkeilte Bus, gegen den die ganze Erholungsleiter gebaut ist --, haengt der
+    // Loop-Task hier fest, der Watchdog feuert, und der daraus folgende Panik-Neustart
+    // ist kein safe_reboot(): er zaehlt in keinem Budget und geht damit an der
+    // Selbstbegrenzung der Erholungsstufe 4 vorbei. Genau die Bootschleife, gegen die
+    // Stufe 4 gebaut ist.
+    //
+    // Erhoben wird der Wert deshalb im usb_client_task (refresh_device_count()); hier
+    // wird nur ein Atomic gelesen.
     if (!initialized_.load()) {
-        // Ohne laufende Host-Bibliothek liefert usb_host_lib_info() nur
-        // ESP_ERR_INVALID_STATE -- das ist "unbekannt", nicht "null Geraete".
+        // Ohne laufende Host-Bibliothek gibt es nichts zu zaehlen. "Unbekannt", nicht
+        // "null Geraete" -- das ist ein anderer Befund und darf in der Historie nicht
+        // so aussehen.
         return -1;
     }
-    // Einziger usb_host_*-Aufruf, der hier stehen darf. Sperrfrei ist er nicht:
-    // usb_host_lib_info() geht ueber usbh_devs_num() und nimmt dort mux_lock mit
-    // portMAX_DELAY (usbh.c:796). Vertretbar ist er trotzdem, und zwar aus einem
-    // anderen Grund -- jeder Halter dieser Sperre macht darunter nur kurze
-    // Listenoperationen ohne Wartepunkt, die Sperre wird also in Mikrosekunden
-    // wieder frei. Alles andere gehoert auf usb_lib_task bzw. usb_client_task,
-    // weil es den Loop-Task ueber den 5-s-Watchdog hinaus anhalten koennte.
+
+    const TickType_t stamp = device_count_stamp_.load(std::memory_order_acquire);
+    if (stamp == 0) {
+        return -1;  // noch nie aufgefrischt
+    }
+    // Ein stehengebliebener Stand ist von einem gueltigen sonst nicht zu unterscheiden.
+    // Frischt der usb_client_task laenger nicht auf, haengt er selbst -- und das ist
+    // eine Aussage, die nach aussen gehoert.
+    if ((xTaskGetTickCount() - stamp) > pdMS_TO_TICKS(timing::DEVICE_COUNT_MAX_AGE_MS)) {
+        return -1;
+    }
+    return device_count_cached_.load(std::memory_order_acquire);
+}
+
+void Esp32UsbTransport::refresh_device_count() {
+    // Nur aus dem usb_client_task. Siehe device_count() fuer die Sperrlage.
+    if (!initialized_.load()) {
+        return;
+    }
     usb_host_lib_info_t info{};
     esp_err_t ret = usb_host_lib_info(&info);
     if (ret != ESP_OK) {
-        return -1;
+        // Kein Stempel: ein Fehlversuch soll den letzten guten Stand nicht als frisch
+        // ausgeben, aber auch keinen falschen Zahlenwert erzeugen. Faellt der Aufruf
+        // dauerhaft durch, laeuft der Stempel ab und device_count() meldet -1.
+        return;
     }
-    return info.num_devices;
+    device_count_cached_.store(info.num_devices, std::memory_order_release);
+    // Tick 0 heisst "noch nie" -- in dem einen Tick nach dem Systemstart wuerde ein
+    // echter Stempel sonst als "nie aufgefrischt" gelesen.
+    const TickType_t now = xTaskGetTickCount();
+    device_count_stamp_.store(now == 0 ? 1 : now, std::memory_order_release);
 }
 
 uint16_t Esp32UsbTransport::get_vendor_id() const {
@@ -1741,6 +1780,16 @@ void Esp32UsbTransport::usb_client_task(void* arg) {
             // Completion-Callbacks, die inflight_control_ herunterzaehlen, laufen im
             // Aufruf direkt darueber.
             transport->service_reopen_request();
+
+            // Die Geraetezahl des Host-Stacks fuer den Loop-Task mitnehmen. Sie gehoert
+            // in genau diesen Task und nicht dorthin, wo sie gebraucht wird:
+            // usb_host_lib_info() nimmt mux_lock mit portMAX_DELAY, und diese Sperre
+            // wird andernorts ueber einen unbegrenzten Wartepunkt gehalten
+            // (handle_epn_halt_flush() ueber hcd_pipe_command(HALT), usbh.c:523-534 ->
+            // hcd_dwc.c:1785). Hier ist ein Warten folgenlos, auf dem Loop-Task waere es
+            // eine Watchdog-Panik -- und die ist ein Neustart, den keine
+            // Selbstbegrenzung erreicht.
+            transport->refresh_device_count();
         } else {
             ESP_LOGD(ESP32_USB_TAG, "No USB client handle available");
             vTaskDelay(pdMS_TO_TICKS(100));
