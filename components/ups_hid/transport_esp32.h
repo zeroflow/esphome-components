@@ -56,6 +56,9 @@ public:
     // Zaehler ist die Vorbedingung fuer jedes Schliessen im Erholungspfad.
     int inflight_control() const override { return inflight_control_.load(std::memory_order_acquire); }
 
+    bool request_device_reopen() override;
+    ReopenResult reopen_result() const override { return reopen_result_.load(std::memory_order_acquire); }
+
 private:
     // USB device structure
     struct UsbDevice {
@@ -102,6 +105,16 @@ private:
     // belastbar -- das ist die Grundlage der Erholungsstufe 2.
     std::atomic<int> inflight_control_{0};
     
+    // Auftragsflagge und Ergebnis der Erholungsstufe 2. Ein einziges Feld fuer beides:
+    // PENDING ist die Flagge, jeder andere Wert das Ergebnis des letzten Auftrags.
+    // Gesetzt wird PENDING vom Loop-Task, alle Endzustaende vom usb_client_task.
+    std::atomic<ReopenResult> reopen_result_{ReopenResult::IDLE};
+    // Tick-Stempel des Auftrags. Er begrenzt, wie lange die Stufe auf
+    // inflight_control() == 0 wartet: heruntergezaehlt wird der Zaehler nur vom
+    // Completion-Callback, und bei verkeiltem Bus kommt der nie -- ohne Frist bliebe
+    // die Stufe fuer immer haengen und mit ihr die ganze Erholungsleiter.
+    std::atomic<TickType_t> reopen_requested_tick_{0};
+
     // Error handling
     mutable std::mutex error_mutex_;
     std::string last_error_;
@@ -140,6 +153,14 @@ private:
     // PTHREAD_MUTEX_NORMAL xSemaphoreCreateMutex() an; ein zweites Nehmen aus demselben
     // Task blockiert mit portMAX_DELAY endgueltig).
     esp_err_t open_enumerated_devices();
+
+    // Arbeitet einen Auftrag aus request_device_reopen() ab. Gehoert ausschliesslich in
+    // den usb_client_task und dort zwischen zwei usb_host_client_handle_events():
+    // usb_host_interface_release(), usb_host_device_close() und usb_host_device_open()
+    // nehmen alle mux_lock mit portMAX_DELAY, und der Release legt bei noch nicht
+    // abgearbeiteten Endpunkt-Ereignissen zusaetzlich vTaskDelay(10) ein
+    // (usb_host.c:1490-1494).
+    void service_reopen_request();
     
     esp_err_t setup_usb_host();
     esp_err_t teardown_usb_host();

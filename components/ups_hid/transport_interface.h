@@ -17,6 +17,22 @@ namespace ups_hid {
  * 
  * Design Pattern: Strategy Pattern for transport selection
  */
+// Ergebnis eines Auftrags "Geraet schliessen und neu oeffnen" (Erholungsstufe 2).
+//
+// Der Auftrag wird vom Loop-Task gestellt und von dem Task abgearbeitet, dem die
+// USB-Aufrufe gehoeren; das Ergebnis holt der Loop-Task hier wieder ab. Ein
+// Endzustand bleibt stehen, bis der naechste Auftrag gestellt wird -- Stufe 3 liest
+// daran ab, ob Stufe 2 an ihrer Vorbedingung gescheitert ist und uebersprungen
+// werden muss.
+enum class ReopenResult : uint8_t {
+    IDLE = 0,          // seit dem Systemstart wurde kein Auftrag gestellt
+    PENDING,           // Auftrag angenommen, noch nicht abgearbeitet
+    SUCCESS,           // Geraet ist wieder offen, Interface beansprucht
+    FAILED,            // Durchlauf beendet, aber keine benutzbare Verbindung
+    BLOCKED_INFLIGHT,  // Frist abgelaufen, ohne dass inflight_control() auf 0 fiel
+    UNSUPPORTED,       // dieser Transport kennt die Stufe nicht
+};
+
 class IUsbTransport {
 public:
     virtual ~IUsbTransport() = default;
@@ -68,6 +84,19 @@ public:
     // Ausloeser der Erholung in der Komponente sitzt und die nur die Schnittstelle
     // kennt.
     virtual int inflight_control() const = 0;
+
+    // Erholungsstufe 2, angestossen aus dem Loop-Task: Interface freigeben, Geraet
+    // schliessen, Geraeteliste fuellen, Geraet neu oeffnen. Der Aufruf setzt nur eine
+    // Auftragsflagge und kehrt sofort zurueck -- die USB-Aufrufe selbst nehmen
+    // mux_lock mit portMAX_DELAY und gehoeren deshalb nicht auf den Loop-Task, der am
+    // Task-Watchdog (5 s, PANIC=y) haengt.
+    //
+    // true heisst "Auftrag angenommen", nicht "gelungen". false heisst, dass dieser
+    // Transport die Stufe nicht kennt oder schon einen Auftrag abarbeitet.
+    virtual bool request_device_reopen() = 0;
+
+    // Ergebnis des zuletzt gestellten Auftrags. PENDING, solange er laeuft.
+    virtual ReopenResult reopen_result() const = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

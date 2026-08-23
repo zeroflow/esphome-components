@@ -46,6 +46,12 @@ public:
     // ist in der Simulation immer erfuellt.
     int inflight_control() const override { return 0; }
 
+    // Es gibt kein Geraet, das sich schliessen und neu oeffnen liesse. Die Stufe
+    // entfaellt ersatzlos, statt Erfolg vorzutaeuschen -- ein SUCCESS hier wuerde der
+    // Komponente melden, ein Ausfall sei behoben, den es nie gab.
+    bool request_device_reopen() override { return false; }
+    ReopenResult reopen_result() const override { return ReopenResult::UNSUPPORTED; }
+
 private:
     bool connected_{false};
     bool initialized_{false};

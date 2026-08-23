@@ -32,6 +32,25 @@ namespace recovery {
     // ohne einen erfolgreichen Lesezyklus vergangen sind. Bei update_interval: 10s sind
     // das die 30 s aus docs/hid-robustheit.md, Abschnitt 5.
     static constexpr uint32_t STAGE1_TRIGGER_INTERVALS = 3;
+
+    // Stufe 2 (Geraet schliessen und neu oeffnen) laeuft an, wenn so viele
+    // Poll-Intervalle ohne einen erfolgreichen Lesezyklus vergangen sind. Bei
+    // update_interval: 10s sind das die 90 s aus docs/hid-robustheit.md, Abschnitt 5.
+    static constexpr uint32_t STAGE2_TRIGGER_INTERVALS = 9;
+
+    // So lange wartet Stufe 2 im usb_client_task auf inflight_control() == 0, bevor sie
+    // ohne Erfolg zurueckkehrt.
+    //
+    // Untergrenze: der laengste Transfer, der noch regulaer unterwegs sein darf. Das ist
+    // der Lesepfad mit protocol_timeout (konfiguriert 15 s, base_ups.yaml:13); mit einer
+    // kuerzeren Frist erklaerte die Stufe einen bloss langsamen Bus fuer verkeilt.
+    // Obergrenze: die Frist muss ablaufen, solange die Erholung noch Sinn hat -- 20 s
+    // sind zwei Poll-Intervalle, danach eskaliert die Leiter auf Stufe 3.
+    //
+    // Ohne Frist waere die Stufe nicht bloss langsam, sondern tot: heruntergezaehlt wird
+    // inflight_control_ ausschliesslich vom Completion-Callback, und genau der bleibt
+    // bei einem haengenden EP0-Transfer aus.
+    static constexpr uint32_t STAGE2_INFLIGHT_WAIT_MS = 20000;
 }
 
 // ==================== Protocol Limits ====================
@@ -264,6 +283,7 @@ namespace usb_reason {
     static constexpr const char* DISCONNECTED = "Device disconnected";
     static constexpr const char* ALREADY_CONNECTED = "Another device ignored, already connected";
     static constexpr const char* LIST_FAILED = "Device list unreadable";
+    static constexpr const char* REOPENING = "Recovery: reopening device";
 }
 
 // ==================== Input Sensitivity Values ====================

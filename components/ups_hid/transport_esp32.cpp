@@ -1114,6 +1114,107 @@ void Esp32UsbTransport::handle_device_gone(usb_device_handle_t dev_hdl) {
     }
 }
 
+bool Esp32UsbTransport::request_device_reopen() {
+    // Ohne laufende Tasks wuerde der Auftrag nie abgearbeitet und die Stufe haenge fuer
+    // immer auf PENDING -- ehrlich ablehnen ist besser als still liegenbleiben.
+    if (!initialized_.load() || !usb_tasks_running_.load()) {
+        return false;
+    }
+
+    if (reopen_result_.load(std::memory_order_acquire) == ReopenResult::PENDING) {
+        return false;  // laeuft schon
+    }
+
+    // Erst die Frist, dann die Flagge: der usb_client_task liest beides und darf die
+    // Flagge nicht sehen, bevor der Stempel steht -- sonst rechnete er die Frist gegen
+    // den Stempel des vorigen Auftrags und gaebe sofort auf.
+    reopen_requested_tick_.store(xTaskGetTickCount(), std::memory_order_relaxed);
+    reopen_result_.store(ReopenResult::PENDING, std::memory_order_release);
+
+    ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 2 beauftragt: Geraet schliessen und neu oeffnen");
+    return true;
+}
+
+void Esp32UsbTransport::service_reopen_request() {
+    if (reopen_result_.load(std::memory_order_acquire) != ReopenResult::PENDING) {
+        return;
+    }
+
+    bool device_was_open = false;
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+
+        // Die Vorbedingung wird hier geprueft und nicht beim Ausloesen: nur in diesem
+        // Sperrabschnitt gilt sie noch, wenn zwei Zeilen weiter geschlossen wird. Ein
+        // Aufrufer von hid_get_report() erhoeht den Zaehler, *bevor* er device_.dev_hdl
+        // unter derselben Sperre kopiert (ControlTransferReservation). Wer die Sperre
+        // haelt und 0 liest, weiss damit: niemand haelt eine Kopie des Handles, und wer
+        // gleich eine holt, findet nullptr vor.
+        //
+        // Ohne diese Zusage ist ein Close mit eingereihtem EP0-Transfer kein Risiko,
+        // sondern eine Gewissheit: usbh_dev_close() prueft beim Uebergang auf
+        // open_count == 0 assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058), und die
+        // Asserts sind auf diesem Build scharf.
+        const int inflight = inflight_control_.load(std::memory_order_acquire);
+        if (inflight != 0) {
+            const TickType_t waited = xTaskGetTickCount() - reopen_requested_tick_.load(std::memory_order_relaxed);
+            if (waited < pdMS_TO_TICKS(recovery::STAGE2_INFLIGHT_WAIT_MS)) {
+                // Naechster Durchlauf der Ereignisschleife, in ~110 ms. Der Callback
+                // eines regulaeren Transfers laeuft in genau dieser Schleife.
+                return;
+            }
+
+            // Frist abgelaufen. Aufgeben statt warten: heruntergezaehlt wird nur vom
+            // Completion-Callback, und bei verkeiltem Bus kommt der nie. Eine Stufe, die
+            // ewig auf ihre Vorbedingung wartet, blockiert die Erholung fuer immer --
+            // deshalb hier ein Misserfolg, an dem Stufe 3 erkennt, dass sie dran ist.
+            ESP_LOGW(ESP32_USB_TAG,
+                     "Erholungsstufe 2 aufgegeben: %d Control-Transfer(s) auch nach %u ms noch "
+                     "in der Schwebe -- Schliessen waere ein sicherer Absturz",
+                     inflight, static_cast<unsigned>(recovery::STAGE2_INFLIGHT_WAIT_MS));
+            reopen_result_.store(ReopenResult::BLOCKED_INFLIGHT, std::memory_order_release);
+            return;
+        }
+
+        device_was_open = device_.dev_hdl != nullptr;
+        if (device_was_open) {
+            // Vor dem Schliessen, nicht danach: ab hier darf niemand mehr annehmen, es
+            // gebe eine benutzbare Verbindung.
+            connected_.store(false);
+            release_and_close_device_locked();
+            device_.address = 0;
+        }
+    }
+
+    if (device_was_open) {
+        ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 2: Geraet geschlossen, oeffne neu");
+    } else {
+        // Das ist das Bild des beobachteten Ausfalls: der Stack fuehrt das Geraet noch
+        // (device_count() == 1), unser Client hat aber laengst kein Handle mehr. Dann
+        // gibt es nichts zu schliessen und die Stufe besteht nur aus dem Neu-Oeffnen.
+        ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 2: kein offenes Geraet, oeffne neu");
+    }
+    set_connection_reason(usb_reason::REOPENING);
+
+    // handle_new_device() nimmt device_mutex_ selbst -- deshalb steht der Aufruf
+    // ausserhalb des Sperrabschnitts oben. Die Sperre ist nicht rekursiv.
+    esp_err_t ret = open_enumerated_devices();
+    const bool ok = (ret == ESP_OK) && connected_.load();
+
+    if (ok) {
+        ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 2 abgeschlossen: Geraet wieder offen");
+    } else {
+        // Kein erneuter Anlauf von hier aus: fuehrt der Stack das Geraet gar nicht mehr,
+        // gibt es nichts zu oeffnen, und Wiederholen wuerde nur die naechste Stufe
+        // verdecken. Die Sperrfrist der Stufe entscheidet ueber den naechsten Anlauf.
+        // Nicht esp_err_to_name(ret) allein: ret ist auch dann ESP_OK, wenn ein Geraet
+        // gefunden, aber nicht beansprucht werden konnte. Den Zweig nennt der Grundtext.
+        ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 2 ohne Erfolg: %s (Geraeteliste: %s, Stack fuehrt %d)",
+                 get_connection_reason().c_str(), esp_err_to_name(ret), device_count());
+    }
+    reopen_result_.store(ok ? ReopenResult::SUCCESS : ReopenResult::FAILED, std::memory_order_release);
+}
+
 void Esp32UsbTransport::usb_lib_task(void* arg) {
     Esp32UsbTransport* transport = static_cast<Esp32UsbTransport*>(arg);
     
@@ -1202,6 +1303,17 @@ void Esp32UsbTransport::usb_client_task(void* arg) {
                 ESP_LOGW(ESP32_USB_TAG, "USB client event handling failed: %s", esp_err_to_name(ret));
                 vTaskDelay(pdMS_TO_TICKS(100)); // Brief delay on error
             }
+
+            // Erholungsstufe 2, zwischen zwei usb_host_client_handle_events(). Hier und
+            // nirgends sonst: usb_host_interface_release(), usb_host_device_close() und
+            // usb_host_device_open() nehmen mux_lock mit portMAX_DELAY, der Release legt
+            // dabei gegebenenfalls vTaskDelay(10) ein -- auf dem Loop-Task waere das ein
+            // Griff nach dem Task-Watchdog. Der Loop-Task setzt nur die Auftragsflagge.
+            //
+            // Die Stelle ist zusaetzlich die guenstigste fuer die Vorbedingung: die
+            // Completion-Callbacks, die inflight_control_ herunterzaehlen, laufen im
+            // Aufruf direkt darueber.
+            transport->service_reopen_request();
         } else {
             ESP_LOGD(ESP32_USB_TAG, "No USB client handle available");
             vTaskDelay(pdMS_TO_TICKS(100));
