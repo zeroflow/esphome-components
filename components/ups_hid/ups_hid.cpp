@@ -68,18 +68,31 @@ void UpsHidComponent::update() {
   
   // Check if protocol detection is needed
   if (!active_protocol_) {
-    if (last_good_protocol_name_.empty()) {
-      // Erststart: es ist nicht bekannt, was am Bus haengt, also darf die Factory
-      // suchen. Nur hier ist der Generic-HID-Fallback ueberhaupt erreichbar -- und nur
-      // hier ist er richtig.
-      ESP_LOGI(TAG, log_messages::ATTEMPTING_DETECTION);
-      if (!detect_protocol()) {
-        note_detect_failure();
-        return;
+    if (!last_good_protocol_name_.empty()) {
+      // Wiederanlauf nach einem Ausfall: gezielt das zuletzt erfolgreiche Protokoll,
+      // eine Scheibe je Poll. Fehlschlaege verbucht redetect_protocol_slice() selbst.
+      if (redetect_protocol_slice()) {
+        ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
+        detect_failures_ = 0;
+        detect_failure_since_ms_ = 0;
+        status_clear_error();
       }
-    } else if (!redetect_protocol_slice()) {
-      // Wiederanlauf laeuft noch (eine Scheibe je update()) oder wartet auf seine
-      // Sperrfrist. Fehlschlaege verbucht er selbst.
+
+      // In jedem Fall zurueck, auch nach einem Treffer. Gelesen wird erst beim
+      // naechsten Poll: read_ups_data() arbeitet mit protocol_timeout (konfiguriert
+      // sind 15 s) je Report, und das gehoert nicht in denselben update()-Aufruf wie
+      // eine Erkennungsscheibe. Nur so bleibt die Zusage dieses Pfades -- hoechstens
+      // ein Control-Transfer und damit hoechstens 1 s Blockade je Durchlauf -- fuer
+      // den ganzen Durchlauf gueltig und nicht bloss fuer die Scheibe selbst.
+      return;
+    }
+
+    // Erststart: es ist nicht bekannt, was am Bus haengt, also darf die Factory
+    // suchen. Nur hier ist der Generic-HID-Fallback ueberhaupt erreichbar -- und nur
+    // hier ist er richtig.
+    ESP_LOGI(TAG, log_messages::ATTEMPTING_DETECTION);
+    if (!detect_protocol()) {
+      note_detect_failure();
       return;
     }
 
