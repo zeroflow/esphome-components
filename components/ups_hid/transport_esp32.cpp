@@ -776,6 +776,10 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     
     std::lock_guard<std::mutex> lock(device_mutex_);
     
+    // Merkt sich, ob der Claim tatsaechlich stand. Nur dann darf -- und muss --
+    // der Aufraeumpfad am Ende das Interface wieder freigeben.
+    bool interface_claimed = false;
+    
     // Check if we already have a device connected
     if (device_.dev_hdl != nullptr) {
         ESP_LOGW(ESP32_USB_TAG, "Device already connected - skipping new device at address %d", dev_addr);
@@ -824,6 +828,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
             // Try to claim HID interface and find endpoints
             ret = claim_interface();
             if (ret == ESP_OK) {
+                interface_claimed = true;
                 ret = find_endpoints();
                 if (ret == ESP_OK) {
                     connected_ = true;
@@ -856,8 +861,27 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
         set_connection_reason(std::string(usb_reason::DESCRIPTOR_FAILED) + ": " + esp_err_to_name(ret));
     }
     
-    // Clean up on failure
-    usb_host_device_close(device_.client_hdl, device_.dev_hdl);
+    // Aufraeumen nach einem Fehlschlag. Scheiterte erst find_endpoints(), haelt der
+    // Client das Interface noch: usb_host_device_close() laeuft dann in
+    // ESP_ERR_INVALID_STATE (usb_host.c:1039-1041) und springt vor das Aufraeumen.
+    // Das Geraet bliebe beim Client geoeffnet, waehrend wir das Handle wegwerfen --
+    // jedes spaetere usb_host_device_open() auf dieselbe Adresse scheitert danach
+    // dauerhaft (usb_host.c:1002-1006), und usb_host_client_deregister() ebenso.
+    // Deshalb zuerst freigeben, so wie handle_device_gone() es bereits tut.
+    if (interface_claimed) {
+        esp_err_t release_ret = usb_host_interface_release(device_.client_hdl, device_.dev_hdl,
+                                                          device_.interface_num);
+        if (release_ret != ESP_OK) {
+            ESP_LOGW(ESP32_USB_TAG, "Interface release during cleanup failed: %s",
+                     esp_err_to_name(release_ret));
+        }
+    }
+    // Beide Rueckgaben werden geprueft und geloggt: dass sie frueher verworfen
+    // wurden, hat genau diesen Fehler so lange verdeckt.
+    esp_err_t close_ret = usb_host_device_close(device_.client_hdl, device_.dev_hdl);
+    if (close_ret != ESP_OK) {
+        ESP_LOGW(ESP32_USB_TAG, "Device close during cleanup failed: %s", esp_err_to_name(close_ret));
+    }
     device_.dev_hdl = nullptr;
 }
 
