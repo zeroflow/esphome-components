@@ -18,7 +18,7 @@ CONF_PROTOCOL_TIMEOUT = "protocol_timeout"
 CONF_PROTOCOL = "protocol"
 CONF_FALLBACK_NOMINAL_VOLTAGE = "fallback_nominal_voltage"
 CONF_UPS_HID_ID = "ups_hid_id"
-CONF_USB_RECOVERY = "usb_recovery"
+CONF_STAGE4_AUTO_REBOOT = "stage4_auto_reboot"
 
 # Known UPS vendor IDs for validation
 KNOWN_VENDOR_IDS = {
@@ -172,18 +172,17 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(UpsHidComponent),
             cv.Optional(CONF_SIMULATION_MODE, default=False): cv.boolean,
-            # Erholungsstufe 3: den USB-Root-Port stromlos schalten und wieder
-            # einschalten -- die Software-Entsprechung des Umsteckens und der einzige
-            # oeffentliche Weg, einen dauerhaft eingereihten EP0-Transfer wieder
-            # loszuwerden.
+            # Erholungsstufe 4: der selbstbegrenzte Geraeteneustart (App.safe_reboot()),
+            # der letzte Ausweg der Leiter. Sagt seit der Entkopplung nichts mehr ueber
+            # Erholungsstufe 3 aus -- die ist auf dieser Hardware nicht einmal gebaut
+            # (Messung M1: VBUS konstant 4,8 V). Der Compile-Zeit-Guard dafuer sitzt
+            # ausschliesslich in ups_hid.h; hier gibt es dafuer keinen Schluessel.
             #
-            # Standard aus. Die Messungen M1 bis M3 aus docs/hid-robustheit.md,
-            # Abschnitt 8, sind noch nicht gemacht: dass der Disconnect beim Abschalten
-            # auf dieser Hardware ueberhaupt feuert, belegt kein Datenblatt. Faellt der
-            # Zyklus durch, laeuft er ins Leere -- und ein Erholungszyklus, der ins Leere
-            # laeuft, ist schlimmer als keiner, weil er ueber seinen Fehlausgang das
-            # Neustart-Budget verbrennt.
-            cv.Optional(CONF_USB_RECOVERY, default=False): cv.boolean,
+            # Standard aus: der automatische Neustart darf nicht stillschweigend zur
+            # Voreinstellung werden. Ist der Schalter an, bleiben die Low-Battery-Sperre
+            # und die Selbstbegrenzung im NVS (RebootBudget, hoechstens zwei je Ausfall
+            # und drei je 24 h) unveraendert wirksam.
+            cv.Optional(CONF_STAGE4_AUTO_REBOOT, default=False): cv.boolean,
             # Manual USB IDs are now primarily for troubleshooting when auto-detection fails
             cv.Optional(CONF_USB_VENDOR_ID): cv.hex_uint16_t,
             cv.Optional(CONF_USB_PRODUCT_ID): cv.hex_uint16_t,
@@ -208,7 +207,7 @@ async def to_code(config):
     await cg.register_component(var, config)
 
     cg.add(var.set_simulation_mode(config[CONF_SIMULATION_MODE]))
-    cg.add(var.set_usb_recovery(config[CONF_USB_RECOVERY]))
+    cg.add(var.set_stage4_auto_reboot(config[CONF_STAGE4_AUTO_REBOOT]))
     
     # USB IDs are now optional - only set if provided for troubleshooting
     if CONF_USB_VENDOR_ID in config:

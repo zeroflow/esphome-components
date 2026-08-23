@@ -339,6 +339,11 @@ void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *gr
       break;
 
     case RecoveryStage::PORT_POWER_CYCLE:
+      // Der Enum-Wert existiert weiterhin (siehe RecoveryStage), aber ohne
+      // UPS_HID_ENABLE_PORT_POWER_CYCLE setzt recovery_stage_ ihn nie -- dieser Zweig
+      // ist auf dieser Hardware unerreichbar. Er bleibt trotzdem stehen, damit ein
+      // Build mit gesetztem Guard (andere Platine) denselben Aufraeumpfad hat.
+      //
       // Denselben Weg zurueck wie Stufe 2: den Auftrag beim Transport ausdruecklich
       // zurueckziehen. Der Aufruf raeumt dort die Auftragsflagge, die Stufenvariable der
       // Zustandsmaschine *und* all_free_seen_ ab -- letzteres setzt sonst niemand
@@ -399,6 +404,11 @@ void UpsHidComponent::supervise_recovery_stage() {
   // bleibt, ist die eine Vorbedingung, die die Komponente selbst pruefen kann: ohne
   // Transport kommt nie wieder ein Ergebnis, und ohne Ergebnis stuende recovery_stage_
   // fuer immer auf 3.
+  //
+  // Ohne UPS_HID_ENABLE_PORT_POWER_CYCLE ist dieser Zweig unerreichbar -- stage steht
+  // nie auf PORT_POWER_CYCLE, weil nichts diese Stufe je startet. Der Vergleich bleibt
+  // stehen, weil der Enum-Wert weiterhin existiert und ein Build mit gesetztem Guard
+  // denselben Schutz braucht.
   if (stage == RecoveryStage::PORT_POWER_CYCLE && !transport_) {
     abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte");
     return;
@@ -445,10 +455,12 @@ bool UpsHidComponent::evaluate_recovery() {
     return !poll_device_reopen();
   }
 
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
   // Dasselbe fuer Stufe 3, und aus demselben Grund: sie zieht sich ueber mehrere Polls
   // und arbeitet im usb_lib_task. Solange der Root-Port stromlos ist oder das Geraet
   // gerade neu enumeriert wird, gibt es hier nichts zu entscheiden und erst recht nichts
-  // zu lesen.
+  // zu lesen. Dieser ganze Zweig existiert nur, wenn UPS_HID_ENABLE_PORT_POWER_CYCLE
+  // gesetzt ist -- auf dieser Hardware ist das nie der Fall.
   if (recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE) {
     if (!poll_port_power_cycle()) {
       return true;  // laeuft noch
@@ -469,6 +481,7 @@ bool UpsHidComponent::evaluate_recovery() {
     }
     return false;
   }
+#endif
 
   // Die Stufen in aufsteigender Reihenfolge. Jede prueft ihren eigenen Ausloeser und
   // ihre eigene Sperrfrist ueber recovery_stage_due(); dass eine Stufe anlaeuft, sperrt
@@ -476,12 +489,19 @@ bool UpsHidComponent::evaluate_recovery() {
   //
   maybe_start_protocol_redetect();
   maybe_start_device_reopen();
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
   maybe_start_port_power_cycle();
+#endif
   maybe_start_reboot();
 
-  // Hat Stufe 2 oder 3 gerade angesetzt, liest dieser Poll nicht mehr.
-  return recovery_stage_ == RecoveryStage::REOPEN_DEVICE ||
-         recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE;
+  // Hat Stufe 2 (oder, mit dem Guard, Stufe 3) gerade angesetzt, liest dieser Poll
+  // nicht mehr. Ohne den Guard ist RecoveryStage::PORT_POWER_CYCLE nie der aktuelle
+  // recovery_stage_ -- niemand setzt ihn.
+  return recovery_stage_ == RecoveryStage::REOPEN_DEVICE
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
+         || recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE
+#endif
+      ;
 }
 
 void UpsHidComponent::maybe_start_device_reopen() {
@@ -609,22 +629,18 @@ bool UpsHidComponent::poll_device_reopen() {
   return true;
 }
 
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
 void UpsHidComponent::maybe_start_port_power_cycle() {
   if (!transport_) {
     return;
   }
 
-  // Der Schalter, und er steht standardmaessig auf aus. Die Messungen M1 bis M3 aus
-  // docs/hid-robustheit.md, Abschnitt 8, sind noch nicht gemacht: dass DISCONNINT beim
-  // Loeschen von PRTPWR feuert, belegt kein Datenblatt, sondern nur ein Kommentar von
-  // Espressif (hcd_dwc.c:1233), und VBUS faellt auf dieser Hardware ohnehin nicht
-  // (usb_phy.c:129-131, :168-172). Faellt der Zyklus hier durch, laeuft er ins Leere und
-  // verbrennt dabei ueber Schritt 7 und 10 das Neustart-Budget -- schlimmer als kein
-  // Erholungszyklus. Die Zustandsmaschine ist gebaut, aber sie schlaeft, bis jemand am
-  // Geraet gemessen hat.
-  if (!usb_recovery_) {
-    return;
-  }
+  // Kein Laufzeitschalter mehr noetig: dass diese Funktion ueberhaupt existiert, setzt
+  // bereits UPS_HID_ENABLE_PORT_POWER_CYCLE voraus (siehe ups_hid.h). Auf dieser
+  // Hardware ist das nie der Fall -- Messung M1 hat VBUS als konstant 4,8 V belegt,
+  // docs/hid-robustheit/pruefung-v3-portpower.md. Faellt der Zyklus auf einer Platine
+  // mit dem Guard durch, laeuft er ins Leere und verbrennt dabei ueber Schritt 7 und
+  // 10 das Neustart-Budget -- schlimmer als kein Erholungszyklus.
 
   // Eine andere Stufe laeuft. Zwei Stufen gleichzeitig am selben Bus waeren im
   // Nachhinein nicht auseinanderzuhalten -- und ein Abschalten mitten in einen
@@ -797,6 +813,7 @@ bool UpsHidComponent::poll_port_power_cycle() {
   recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
   return true;
 }
+#endif  // UPS_HID_ENABLE_PORT_POWER_CYCLE
 
 // ==================== Erholungsstufe 4: Geraeteneustart ====================
 //
@@ -916,10 +933,10 @@ void UpsHidComponent::build_recovery_evidence(const char *ausloeser, char *out, 
 }
 
 void UpsHidComponent::maybe_start_reboot() {
-  // Derselbe Schalter wie Stufe 3, und das ist keine Bequemlichkeit: der Hauptausloeser
-  // dieser Stufe ist der Fehlausgang der Stufe 3. Ein Geraet, auf dem der Port-Zyklus
-  // noch nicht gemessen ist (M1 bis M3), soll sich auch nicht von selbst neu starten.
-  if (!usb_recovery_) {
+  // Eigener Schalter, seit der Entkopplung unabhaengig von Stufe 3 (siehe
+  // set_stage4_auto_reboot()). Er sagt nichts mehr ueber Stufe 3 aus -- die ist auf
+  // dieser Hardware nicht einmal gebaut. Aus, bis jemand ihn bewusst setzt.
+  if (!stage4_auto_reboot_) {
     return;
   }
 
@@ -932,8 +949,15 @@ void UpsHidComponent::maybe_start_reboot() {
 
   // Ausloeser 1: Stufe 3 ist gefahren und hat den Bus nicht zurueckgebracht. Sie loest den
   // Neustart nicht mehr selbst aus, sondern beantragt ihn hier -- siehe die Begruendung
-  // in poll_port_power_cycle().
+  // in poll_port_power_cycle(). Uebergangszustand dieser Aufgabe: reboot_requested_ ist
+  // seit dem Guard oben nur noch gebaut, wenn UPS_HID_ENABLE_PORT_POWER_CYCLE gesetzt
+  // ist; ohne Guard bleibt dieser Ausloeser also immer aus. Aufgabe 2 loest ihn zusammen
+  // mit by_stuck und by_stage3_done vollstaendig durch stage3_reboot_request() ab.
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
   const bool by_stage3 = reboot_requested_;
+#else
+  const bool by_stage3 = false;
+#endif
 
   // Ausloeser 2: 30 min ohne einen erfolgreichen Lesezyklus. In Wanduhrzeit gerechnet,
   // weil die Frist einen Neustart begruendet; die Zyklenzahl steht daneben, weil ein
@@ -978,9 +1002,14 @@ void UpsHidComponent::maybe_start_reboot() {
   }
 
   const char *ausloeser =
-      by_stage3 ? (reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg")
-                : (by_stuck ? "Stufe 3 sitzt im Transport fest"
-                            : (by_stage3_done ? "Stufe 3 ohne Erfolg" : "30 min ohne Lesezyklus"));
+      by_stage3
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
+          ? (reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg")
+#else
+          ? "Stufe 3 ohne Erfolg"  // unerreichbar: by_stage3 ist ohne den Guard immer false
+#endif
+          : (by_stuck ? "Stufe 3 sitzt im Transport fest"
+                      : (by_stage3_done ? "Stufe 3 ohne Erfolg" : "30 min ohne Lesezyklus"));
 
   // ---- Sperre 1: ein echtes LB darf nicht verlorengehen ----
   //
@@ -1509,8 +1538,10 @@ void UpsHidComponent::recovery_reset() {
   // beendet -- und damit das einzige, das die Serie automatischer Neustarts loeschen
   // darf. Ein blosser Zeitablauf darf es nicht: genau der wuerde aus zwei erlaubten
   // Neustarts unbegrenzt viele machen.
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
   reboot_requested_ = false;
   reboot_request_reason_ = nullptr;
+#endif
   reboot_blocked_logged_ = nullptr;
   // window_count bleibt ausdruecklich stehen. Es ist die Grenze *ueber* Ausfaelle hinweg
   // und faengt genau den Fall ab, dass zwischen zwei Neustarts jeweils ein einzelner
@@ -1529,10 +1560,20 @@ void UpsHidComponent::recovery_reset() {
 void UpsHidComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "UPS HID Component:");
   ESP_LOGCONFIG(TAG, "  Simulation Mode: %s", simulation_mode_ ? status::YES : status::NO);
-  // Sichtbar machen, ob die Rettungsmassnahme ueberhaupt scharf ist. Sie ist der einzige
-  // Eingriff der Leiter, der den Bus wirklich abschaltet, und sie steht bis zu den
-  // Messungen M1 bis M3 standardmaessig still.
-  ESP_LOGCONFIG(TAG, "  USB Recovery (Stufen 3 und 4): %s", usb_recovery_ ? status::YES : status::NO);
+  // Sichtbar machen, ob die tiefste Eingriffsstufe der Leiter scharf ist -- ein
+  // Geraeteneustart ist der eingriffsstaerkste Schritt der ganzen Leiter.
+  ESP_LOGCONFIG(TAG, "  Erholungsstufe 4 (automatischer Neustart): %s",
+                stage4_auto_reboot_ ? status::YES : status::NO);
+  // Stufe 3 ist keine Konfigurationsfrage mehr: sie ist auf dieser Hardware nicht
+  // gebaut, weil Messung M1 den Root-Port als nicht stromlos schaltbar belegt hat --
+  // VBUS bleibt konstant bei 4,8 V (docs/hid-robustheit/pruefung-v3-portpower.md).
+  // Diese Zeile steht bewusst ausserhalb jedes Guards, damit sie in jedem Build
+  // erscheint.
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
+  ESP_LOGCONFIG(TAG, "  Erholungsstufe 3 (Root-Port-Zyklus): gebaut (UPS_HID_ENABLE_PORT_POWER_CYCLE=1)");
+#else
+  ESP_LOGCONFIG(TAG, "  Erholungsstufe 3 (Root-Port-Zyklus): auf dieser Hardware nicht gebaut, M1 widerlegt");
+#endif
   // Das Neustart-Budget der Stufe 4 gehoert in die Startausgabe: es ist der einzige
   // Zustand, der einen Neustart ueberlebt, und der einzige Grund, aus dem die Leiter
   // nach einem Ausfall gar nichts mehr tut.

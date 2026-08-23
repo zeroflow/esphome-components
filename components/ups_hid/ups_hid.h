@@ -63,6 +63,21 @@ namespace esphome
     class UpsProtocolBase;
     class IUsbTransport;
 
+    // Kompilierzeit-Schalter fuer Erholungsstufe 3 (Root-Port stromlos schalten).
+    // Default AUS: Messung M1 hat bewiesen, dass der USB-Root-Port auf der
+    // Zielhardware (Waveshare ESP32-S3-ETH) nicht stromlos schaltbar ist -- VBUS
+    // bleibt laut Messung konstant bei 4,8 V (docs/hid-robustheit/pruefung-v3-
+    // portpower.md). Die Stufe ist auf dieser Hardware nicht "deaktiviert", sondern
+    // nicht baubar, weil wirkungslos (D-03).
+    //
+    // Fuer eine kuenftige Platine mit schaltbarem VBUS: diese eine Zeile auf 1
+    // setzen. Kein YAML-Schluessel dafuer -- ein Laufzeit-Schalter mit Default false
+    // erfuellt "kann nicht versehentlich scharf geschaltet werden" nur dem
+    // Buchstaben nach, ein nicht gebauter Pfad hart (D-01).
+#ifndef UPS_HID_ENABLE_PORT_POWER_CYCLE
+#define UPS_HID_ENABLE_PORT_POWER_CYCLE 0
+#endif
+
     // ==================== Erholung nach einem USB-Ausfall ====================
     //
     // Die Stufen eskalieren: jede greift tiefer in den USB-Stack ein als die vorige,
@@ -168,24 +183,21 @@ namespace esphome
       // Configuration setters with validation
       void set_simulation_mode(bool simulation_mode) { simulation_mode_ = simulation_mode; }
 
-      // Schalter fuer die Erholungsstufen 3 (Root-Port stromlos schalten) und 4
-      // (selbstbegrenzter Geraeteneustart). Standard ist aus,
-      // und das ist keine Vorsicht auf Verdacht: die Messungen M1 bis M3 aus
-      // docs/hid-robustheit.md, Abschnitt 8, sind noch nicht gemacht. Ob DISCONNINT auf
-      // dieser Hardware beim Loeschen von PRTPWR ueberhaupt feuert, belegt kein
-      // Datenblatt, sondern nur ein Kommentar von Espressif (hcd_dwc.c:1233). Faellt der
-      // Zyklus hier durch, laeuft er ins Leere -- und ein Erholungszyklus, der ins Leere
-      // laeuft, ist schlimmer als keiner, weil er das Neustart-Budget verbrennt.
+      // Laufzeitschalter fuer Erholungsstufe 4 (selbstbegrenzter Geraeteneustart,
+      // App.safe_reboot()). Er sagt seit der Entkopplung nichts mehr ueber Stufe 3
+      // aus -- die ist auf dieser Hardware nicht einmal gebaut (siehe
+      // UPS_HID_ENABLE_PORT_POWER_CYCLE oben). Stufe 4 hat eigene Ausloeser
+      // (maybe_start_reboot()): die erschoepfte Stufe 2 und ein Zeitauslöser ohne
+      // Lesezyklus.
       //
-      // Stufe 4 haengt am selben Schalter, und das ist keine Bequemlichkeit: ihr
-      // Hauptausloeser ist der Fehlausgang der Stufe 3, und ihr Mittel -- ein
-      // Geraeteneustart -- ist der eingriffsstaerkste der ganzen Leiter. Ein Geraet, auf
-      // dem der Port-Zyklus noch nicht gemessen ist, soll sich auch nicht von selbst neu
-      // starten.
+      // Standard ist aus: der automatische Neustart darf nicht stillschweigend zur
+      // Voreinstellung werden. Wer diese Konfiguration uebernimmt, ohne den Schalter
+      // bewusst zu setzen, soll kein Geraet bekommen, das sich selbst neu startet.
       //
-      // Ist der Schalter aus, werden weder Zyklus noch Neustart je ausgeloest; beides ist
-      // gebaut, aber schlafend.
-      void set_usb_recovery(bool usb_recovery) { usb_recovery_ = usb_recovery; }
+      // Ist der Schalter aus, laeuft Stufe 4 nie an. Ist er an, bleiben die
+      // Low-Battery-Sperre und die Budget-Sperre im NVS unveraendert wirksam --
+      // dieser Schalter umgeht keine der beiden.
+      void set_stage4_auto_reboot(bool aktiv) { stage4_auto_reboot_ = aktiv; }
       void set_usb_vendor_id(uint16_t vendor_id) { 
         usb_vendor_id_ = vendor_id; 
       }
@@ -264,8 +276,8 @@ namespace esphome
     protected:
       bool simulation_mode_{false};
 
-      // Siehe set_usb_recovery(). Aus, bis M1 bis M3 am Geraet gemessen sind.
-      bool usb_recovery_{false};
+      // Siehe set_stage4_auto_reboot(). Aus, bis jemand ihn bewusst setzt.
+      bool stage4_auto_reboot_{false};
       uint16_t usb_vendor_id_{0};  // 0 means auto-detect
       uint16_t usb_product_id_{0}; // 0 means auto-detect
       uint32_t protocol_timeout_ms_{10000};
@@ -407,13 +419,18 @@ namespace esphome
 
       // ---- Stufe 4: Zustand ----
       //
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
       // Die Flagge, die Stufe 3 aus ihrem Fehlausgang setzt. Sie ist der Grund, warum
       // Stufe 3 nicht mehr selbst neu startet: ein Neustart, der an der Selbstbegrenzung
       // vorbei ausgeloest wird, ist genau die Bootschleife, gegen die sie gebaut ist.
+      // Nur relevant, wenn Stufe 3 ueberhaupt gebaut ist (siehe
+      // UPS_HID_ENABLE_PORT_POWER_CYCLE) -- ohne den Guard existiert kein Absender, der
+      // diese Flagge je setzen koennte.
       bool reboot_requested_{false};
       // Warum Stufe 3 den Neustart verlangt. Zeigt auf ein String-Literal, wird also nie
       // ungueltig; nullptr heisst "kein Auftrag".
       const char *reboot_request_reason_{nullptr};
+#endif
 
       // Budget im NVS, siehe RebootBudget oben. Im RAM gehalten und nur dann geschrieben,
       // wenn sich wirklich etwas geaendert hat -- NVS ist Flash.
@@ -536,14 +553,18 @@ namespace esphome
       // Wechsel hineinredet und die Vorbedingung ueberhaupt erreichbar bleibt.
       bool poll_device_reopen();
 
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
       // Erholungsstufe 3: prueft die Ausloeser und beauftragt den Transport, den
       // Root-Port stromlos zu schalten und wieder einzuschalten. Auch hier laeuft kein
       // einziger usb_host_*-Aufruf auf dem Loop-Task -- die gesamte Zustandsmaschine
-      // liegt im usb_lib_task, dieser Aufruf setzt nur die Flagge und weckt ihn.
+      // liegt im usb_lib_task, dieser Aufruf setzt nur die Flagge und weckt ihn. Nur
+      // gebaut, wenn UPS_HID_ENABLE_PORT_POWER_CYCLE gesetzt ist -- auf dieser
+      // Hardware ist das nie der Fall (M1).
       void maybe_start_port_power_cycle();
 
       // Holt das Ergebnis eines laufenden Zyklus ab. false heisst "laeuft noch".
       bool poll_port_power_cycle();
+#endif
 
       // Erholungsstufe 4: der letzte Ausweg, ein Geraeteneustart. Prueft die Ausloeser,
       // die Selbstbegrenzung und die Sperre gegen den Verlust eines echten LB, sichert
