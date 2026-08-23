@@ -383,12 +383,27 @@ bool UpsHidComponent::poll_device_reopen() {
   }
 
   switch (transport_->reopen_result()) {
-    case ReopenResult::PENDING:
+    case ReopenResult::PENDING: {
       // Laeuft noch. Der usb_client_task wartet auf inflight_control() == 0 und gibt
-      // spaetestens nach recovery::STAGE2_INFLIGHT_WAIT_MS auf -- diese Schleife ist
-      // also begrenzt und kann nicht zum Dauerzustand werden.
-      ESP_LOGD(TAG, "Erholung Stufe 2 laeuft noch");
-      return false;
+      // spaetestens nach recovery::STAGE2_INFLIGHT_WAIT_MS selbst auf.
+      //
+      // Die zweite Frist hier ist die Notbremse fuer den Fall, dass er das nicht mehr
+      // tut -- ein Task, der nicht mehr laeuft, beantwortet den Auftrag nie. Ohne sie
+      // stuende recovery_stage_ fuer immer auf 2, update() kehrte in jedem Poll vor dem
+      // Lesen zurueck, und die Stufe, die einen Dauerausfall beheben soll, waere selbst
+      // einer. Doppelte Frist, damit im Normalfall immer der usb_client_task antwortet
+      // und diese Bremse nicht in ein regulaeres Aufgeben hineingreift.
+      const uint8_t idx = static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE);
+      const uint32_t running_ms = millis() - recovery_[idx].last_attempt_ms;
+      if (running_ms <= 2 * recovery::STAGE2_INFLIGHT_WAIT_MS) {
+        ESP_LOGD(TAG, "Erholung Stufe 2 laeuft noch (%u ms)", static_cast<unsigned>(running_ms));
+        return false;
+      }
+      ESP_LOGE(TAG, "Erholung Stufe 2 antwortet seit %u ms nicht -- der usb_client_task "
+                    "arbeitet den Auftrag nicht ab; Stufe wird abgebrochen",
+               static_cast<unsigned>(running_ms));
+      break;
+    }
 
     case ReopenResult::SUCCESS:
       // Erfolg heisst hier "das Geraet ist wieder offen und beansprucht" -- nicht "der
