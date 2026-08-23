@@ -76,7 +76,17 @@ void UpsHidComponent::update() {
   // bauen. Ein Ausfall ist ausserdem nicht an einen Zweig gebunden: der stille Fall
   // steckt im Zweig "Transport getrennt" darunter, und gerade dort muessen die
   // spaeteren Stufen greifen.
-  evaluate_recovery();
+  //
+  // Kehrt sie true zurueck, hat eine Stufe gerade den Bus in der Hand -- Stufe 2 laesst
+  // den usb_client_task das Geraet schliessen und neu oeffnen. In diesen Zyklen liest
+  // update() nicht: waehrend eines Wechsels ist jede Antwort entweder ausgeblieben oder
+  // nicht zuzuordnen, und jeder Transfer, den der Loop-Task dazwischenschiebt, haelt die
+  // Vorbedingung inflight_control() == 0 laenger unerfuellt. Die Wartezeit ist begrenzt:
+  // der Auftrag endet spaetestens nach recovery::STAGE2_INFLIGHT_WAIT_MS, also nach
+  // zwei Poll-Intervallen.
+  if (evaluate_recovery()) {
+    return;
+  }
 
   if (!transport_ || !transport_->is_connected()) {
     // Gemerkter Name und Protokollobjekt bleiben hier bewusst stehen. Der Name wurde an
@@ -281,7 +291,7 @@ void UpsHidComponent::discard_protocol_on_device_change() {
   device_identity_known_ = true;
 }
 
-void UpsHidComponent::evaluate_recovery() {
+bool UpsHidComponent::evaluate_recovery() {
   // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() erreicht -- das
   // ist der ganze Zweck dieser Funktion, siehe die Begruendung an der Aufrufstelle.
   //
@@ -289,18 +299,125 @@ void UpsHidComponent::evaluate_recovery() {
   // ist nichts zu erholen. cycles_since_read_ ist unmittelbar vorher erhoeht worden,
   // steht hier also auf 1, solange alles laeuft.
   if (cycles_since_read_ <= 1) {
-    return;
+    return false;
+  }
+
+  // Laeuft Stufe 2 schon, ist nur ihr Ergebnis abzuholen. Sie ist die erste Stufe, die
+  // in einem fremden Task arbeitet: bis der usb_client_task den Auftrag erledigt hat,
+  // gibt es hier nichts zu entscheiden, und ein Anlauf einer anderen Stufe traefe ein
+  // Geraet, das gerade geschlossen wird.
+  if (recovery_stage_ == RecoveryStage::REOPEN_DEVICE) {
+    return !poll_device_reopen();
   }
 
   // Die Stufen in aufsteigender Reihenfolge. Jede prueft ihren eigenen Ausloeser und
   // ihre eigene Sperrfrist ueber recovery_stage_due(); dass eine Stufe anlaeuft, sperrt
   // die hoeheren nicht -- das erledigt deren eigener, spaeterer Ausloeser.
   //
-  // Hier haengen die Tasks 5 bis 7 ihre Stufen an:
-  //   Task 5 -> maybe_start_device_reopen()     (RecoveryStage::REOPEN_DEVICE)
+  // Hier haengen die Tasks 6 und 7 ihre Stufen an:
   //   Task 6 -> maybe_start_port_power_cycle()  (RecoveryStage::PORT_POWER_CYCLE)
   //   Task 7 -> maybe_start_reboot()            (RecoveryStage::REBOOT)
   maybe_start_protocol_redetect();
+  maybe_start_device_reopen();
+
+  // Hat Stufe 2 gerade angesetzt, liest dieser Poll nicht mehr.
+  return recovery_stage_ == RecoveryStage::REOPEN_DEVICE;
+}
+
+void UpsHidComponent::maybe_start_device_reopen() {
+  if (!transport_) {
+    return;
+  }
+
+  // Eine andere Stufe laeuft -- Stufe 1 zieht sich ueber acht Polls. Zwei Stufen
+  // gleichzeitig am selben Geraet waeren im Nachhinein nicht mehr auseinanderzuhalten:
+  // welche gewirkt hat, saehe man nicht, und ein Scheibendurchgang liefe in ein Geraet
+  // hinein, das gerade geschlossen wird.
+  if (recovery_stage_ != RecoveryStage::NONE) {
+    return;
+  }
+
+  // Ausloeser 1: 9 x update_interval ohne erfolgreichen Read. cycles_since_read_ statt
+  // millis_since_last_read(), weil "noch nie gelesen" als Alter UINT32_MAX liefert und
+  // die Stufe sonst schon kurz nach dem Booten anliefe.
+  const bool by_age = cycles_since_read_ >= recovery::STAGE2_TRIGGER_INTERVALS;
+
+  // Ausloeser 2: Stufe 1 hat ihre Anlaeufe verbraucht. Ab max_attempts gilt fuer sie
+  // backoff_ms statt cooldown_ms -- sie tritt also von sich aus zurueck, und genau das
+  // ist der Zeitpunkt, ab dem Stufe 2 nicht mehr warten muss.
+  const uint8_t stage1 = static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL);
+  const bool by_stage1 = recovery_[stage1].attempts >= RECOVERY_POLICY[stage1].max_attempts;
+
+  if (!by_age && !by_stage1) {
+    return;
+  }
+
+  if (!recovery_stage_due(RecoveryStage::REOPEN_DEVICE)) {
+    return;
+  }
+
+  // Bewusst *keine* Vorpruefung auf inflight_control() == 0 an dieser Stelle. Die
+  // Vorbedingung ist hart, aber sie gehoert in den Task, der schliesst, und in denselben
+  // Sperrabschnitt: hier gelesen waere sie bis zum Close laengst wieder ueberholt. Vor
+  // allem aber waere sie hier schaedlich. Kommt der eingereihte Transfer nie zurueck --
+  // der verkeilte Bus, gegen den Stufe 3 gebaut wird --, faende diese Pruefung nie eine
+  // 0 vor; die Stufe liefe nie an, meldete nie einen Misserfolg, und die Leiter kaeme
+  // still zum Stehen. So laeuft sie an, scheitert an der Vorbedingung im richtigen Task
+  // und hinterlaesst mit reopen_blocked_inflight_ genau die Aussage, die Stufe 3 braucht.
+  if (!transport_->request_device_reopen()) {
+    ESP_LOGD(TAG, "Erholung Stufe 2 entfaellt: der Transport nimmt keinen Auftrag an");
+    return;
+  }
+
+  recovery_stage_begin(RecoveryStage::REOPEN_DEVICE);
+  ESP_LOGW(TAG, "Erholung Stufe 2: Geraet schliessen und neu oeffnen (Stack fuehrt %d Geraet(e), "
+                "Transport meldet %s, ausgeloest durch %s)",
+           transport_->device_count(), transport_->is_connected() ? "verbunden" : "getrennt",
+           by_age ? "Alter" : "Stufe 1");
+}
+
+bool UpsHidComponent::poll_device_reopen() {
+  if (!transport_) {
+    recovery_stage_end(RecoveryStage::REOPEN_DEVICE);
+    return true;
+  }
+
+  switch (transport_->reopen_result()) {
+    case ReopenResult::PENDING:
+      // Laeuft noch. Der usb_client_task wartet auf inflight_control() == 0 und gibt
+      // spaetestens nach recovery::STAGE2_INFLIGHT_WAIT_MS auf -- diese Schleife ist
+      // also begrenzt und kann nicht zum Dauerzustand werden.
+      ESP_LOGD(TAG, "Erholung Stufe 2 laeuft noch");
+      return false;
+
+    case ReopenResult::SUCCESS:
+      // Erfolg heisst hier "das Geraet ist wieder offen und beansprucht" -- nicht "der
+      // Ausfall ist behoben". Das entscheidet erst der naechste Lesezyklus, und nur der
+      // ruft recovery_reset(). Die Anlaeufe der Stufe bleiben so lange stehen.
+      ESP_LOGI(TAG, "Erholung Stufe 2: Geraet neu geoeffnet, der naechste Poll liest wieder");
+      reopen_blocked_inflight_ = false;
+      break;
+
+    case ReopenResult::BLOCKED_INFLIGHT:
+      // Der Ausstieg, den Stufe 3 abfragt. Ein Control-Transfer haengt und kommt nicht
+      // zurueck; ein Close waere in diesem Zustand kein Risiko, sondern ein sicherer
+      // Absturz. Loskommen kann man davon nur ueber den Port-Power-Zyklus.
+      ESP_LOGW(TAG, "Erholung Stufe 2 kommt nicht zum Zug: ein Control-Transfer haengt "
+                    "dauerhaft -- das loest erst Stufe 3");
+      reopen_blocked_inflight_ = true;
+      break;
+
+    default:
+      // FAILED, UNSUPPORTED und (theoretisch) IDLE. Kein erneuter Anlauf von hier aus:
+      // fuehrt der Stack das Geraet gar nicht mehr, gibt es nichts zu oeffnen, und
+      // Wiederholen verdeckte nur die naechste Stufe. Die Sperrfrist entscheidet.
+      ESP_LOGW(TAG, "Erholung Stufe 2 ohne Erfolg (Stack fuehrt %d Geraet(e))",
+               transport_->device_count());
+      break;
+  }
+
+  recovery_stage_end(RecoveryStage::REOPEN_DEVICE);
+  return true;
 }
 
 void UpsHidComponent::maybe_start_protocol_redetect() {
@@ -582,6 +699,11 @@ void UpsHidComponent::recovery_reset() {
   // Die Meldung "kennt kein Scheibenverfahren" darf beim naechsten Ausfall wieder
   // erscheinen -- sie gilt fuer das dann aktive Protokoll, das ein anderes sein kann.
   redetect_unsupported_logged_ = false;
+
+  // Der haengende Transfer ist mit dem erfolgreichen Read erwiesenermassen weg. Bliebe
+  // der Merker stehen, uebersprunge Stufe 3 beim naechsten, ganz anderen Ausfall die
+  // billigere Stufe 2 ohne Grund.
+  reopen_blocked_inflight_ = false;
 }
 
 void UpsHidComponent::dump_config() {
@@ -823,18 +945,25 @@ void UpsHidComponent::publish_usb_state() {
   // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
   // 0 und 6 pendelte. cyc ist die Zahl der Polls seit dem letzten erfolgreichen
   // Read -- die Groesse, die im Dauerausfall monoton waechst, egal wo es klemmt.
-  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 ueber die gesamte
-  // Laufzeit". Der zweite Wert wird nie zurueckgesetzt und beantwortet damit die
-  // Frage, ob sich das Geraet schon einmal von selbst gefangen hat.
+  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 / Anlaeufe der Stufe 2",
+  // beide ueber die gesamte Laufzeit. Die beiden hinteren Werte werden nie
+  // zurueckgesetzt und beantworten damit die Frage, ob sich das Geraet schon einmal von
+  // selbst gefangen hat -- und auf welcher Stufe. Ein angehaengtes "!" heisst: Stufe 2
+  // ist an ihrer Vorbedingung gescheitert, ein Control-Transfer haengt dauerhaft. Das
+  // ist der Zustand, den ohne Port-Power-Zyklus (Stufe 3) nichts mehr aufloest, und er
+  // gehoert nach aussen sichtbar -- im letzten Ausfall hat genau diese Unterscheidung
+  // gefehlt.
   char suffix[96];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u",
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u%s",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
            static_cast<unsigned>(read_failures_),
            static_cast<unsigned>(detect_failures_),
            static_cast<unsigned>(cycles_since_read_),
            static_cast<unsigned>(recovery_stage_),
-           static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts));
+           static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts),
+           static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE)].total_attempts),
+           reopen_blocked_inflight_ ? "!" : "");
   const std::string state = reason + suffix;
 
   // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu

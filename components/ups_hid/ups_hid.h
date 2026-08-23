@@ -294,6 +294,18 @@ namespace esphome
       // Damit "Protokoll kennt kein Scheibenverfahren" nicht bei jedem Poll im Log
       // steht. Wird von recovery_reset() zurueckgesetzt.
       bool redetect_unsupported_logged_{false};
+
+      // Stufe 2 hat an ihrer Vorbedingung aufgegeben: ein Control-Transfer haengt seit
+      // ueber recovery::STAGE2_INFLIGHT_WAIT_MS in der Schwebe, und damit ist ein
+      // usb_host_device_close() kein Risiko, sondern ein sicherer Absturz
+      // (assert(num_ctrl_xfers_inflight == 0), usbh.c:1058).
+      //
+      // Das ist die Ausstiegsbedingung fuer Stufe 3 (Task 6): einen haengenden
+      // EP0-Transfer wird man nur ueber den Port-Power-Zyklus wieder los, und Stufe 2
+      // kann in diesem Zustand nichts ausrichten -- sie waere ohne diesen Merker eine
+      // Sperre statt einer Stufe. Zurueckgesetzt von recovery_reset() und von einem
+      // geglueckten Anlauf der Stufe 2.
+      bool reopen_blocked_inflight_{false};
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
@@ -358,9 +370,12 @@ namespace esphome
       void discard_protocol_on_device_change();
 
       // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() gerufen,
-      // damit kein Zweig die Ausloeser der Stufen verdecken kann. Die Tasks 5 bis 7
+      // damit kein Zweig die Ausloeser der Stufen verdecken kann. Die Tasks 6 und 7
       // haengen ihre Stufen hier an, nicht an einem einzelnen Zweig.
-      void evaluate_recovery();
+      //
+      // true heisst: eine Stufe hat gerade den Bus in der Hand, dieser Poll liest
+      // nicht. update() kehrt dann sofort zurueck.
+      bool evaluate_recovery();
 
       // Erholungsstufe 1: prueft die Ausloeser und verwirft bei Bedarf das aktive
       // Protokollobjekt. Die eigentliche Arbeit macht redetect_protocol_slice() in den
@@ -370,6 +385,16 @@ namespace esphome
       // Genau eine Scheibe der gezielten Neuerkennung, hoechstens ein Control-Transfer.
       // Liefert erst dann true, wenn active_protocol_ wieder steht.
       bool redetect_protocol_slice();
+
+      // Erholungsstufe 2: prueft die Ausloeser und beauftragt den Transport, das Geraet
+      // zu schliessen und neu zu oeffnen. Hier laeuft kein einziger usb_host_*-Aufruf --
+      // die Arbeit macht der usb_client_task, dieser Aufruf setzt nur die Flagge.
+      void maybe_start_device_reopen();
+
+      // Holt das Ergebnis eines laufenden Auftrags ab. false heisst "laeuft noch";
+      // solange liest dieser Poll nicht, damit der Loop-Task dem Transport nicht in den
+      // Wechsel hineinredet und die Vorbedingung ueberhaupt erreichbar bleibt.
+      bool poll_device_reopen();
 
       // Einen gescheiterten Erkennungsversuch verbuchen (Zaehler, Zeitstempel, ab der
       // Schwelle die Fehlermeldung nach aussen).
