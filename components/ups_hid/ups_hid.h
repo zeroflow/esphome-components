@@ -163,7 +163,26 @@ namespace esphome
       // Diagnose-Entities task-uebergreifend gelesen wird, waehrend update() ihn
       // schreibt. Ein einfaches uint32_t waere hier formal ein Data Race.
       std::atomic<uint32_t> last_successful_read_{0};
-      uint32_t consecutive_failures_{0};
+      // Zwei Fehlerarten mit gegensaetzlichen Folgen: "Erkennung gescheitert" heisst,
+      // es gibt gar kein brauchbares Protokollobjekt; "Lesen gescheitert" heisst, das
+      // Objekt steht, aber das Geraet antwortet nicht. Frueher zaehlte ein einziges
+      // consecutive_failures_ beides -- und der Protokoll-Reset setzte es auf 0 zurueck.
+      // Im Dauerausfall pendelte die Anzeige damit zwischen 0 und 6, statt zu wachsen;
+      // wie lange der Ausfall schon lief, war ihr nicht mehr anzusehen. Beide Zaehler
+      // werden jetzt ausschliesslich vom jeweils eigenen Erfolg geloescht.
+      uint32_t detect_failures_{0};
+      uint32_t detect_failure_since_ms_{0};  // millis() der ersten Erkennungsstoerung der Serie
+      uint32_t read_failures_{0};
+      uint32_t read_failure_since_ms_{0};    // millis() der ersten Lesestoerung der Serie
+
+      // Poll-Zyklen seit dem letzten erfolgreichen Read. Wird ganz oben in update()
+      // erhoeht und nur von einem erfolgreichen Read geloescht. Das ist die eine
+      // exportierte Groesse, die im Dauerausfall garantiert monoton waechst -- egal, in
+      // welchem Zweig update() haengenbleibt. Die beiden Zaehler darueber tun das nur,
+      // solange der Ausfall in ihrem eigenen Zweig steckt: schaltet die Erholung von
+      // "Lesen" auf "Erkennen" um, steht der eine still und der andere laeuft an.
+      uint32_t cycles_since_read_{0};
+
       uint32_t max_consecutive_failures_{5};  // Limit re-detection attempts
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access

@@ -40,11 +40,24 @@ void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETUP_COMPLETE);
 }
 
+// Dauer der laufenden Fehlerserie in Sekunden. 0 heisst "die Serie faengt gerade
+// erst an" und ist von "keine Serie" nicht zu unterscheiden -- das ist gewollt, der
+// Wert steht nur neben dem Zaehler im Log.
+static uint32_t failure_series_seconds(uint32_t since_ms) {
+  return since_ms == 0 ? 0 : (millis() - since_ms) / 1000;
+}
+
 void UpsHidComponent::update() {
   // Zuerst und bedingungslos: der USB-Zustand ist gerade dann die einzige
   // Information, wenn unten sofort abgebrochen wird.
   publish_usb_state();
   publish_diagnostics();
+
+  // Erst nach dem Veroeffentlichen erhoehen: so zeigt die Entity im Normalbetrieb
+  // stabil 0 und aendert sich nicht bei jedem Poll. Die Erhoehung steht bewusst vor
+  // allen Ruecksprungpunkten, damit sie auch den Zweig "Transport getrennt" erfasst --
+  // sonst waere ausgerechnet der stille Dauerausfall der einzige, der nicht zaehlt.
+  cycles_since_read_++;
 
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
@@ -58,15 +71,20 @@ void UpsHidComponent::update() {
     ESP_LOGI(TAG, log_messages::ATTEMPTING_DETECTION);
     if (detect_protocol()) {
       ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
-      consecutive_failures_ = 0;
+      detect_failures_ = 0;
+      detect_failure_since_ms_ = 0;
       // Gegenstueck zu status_set_error() unten: ohne das bliebe die Fehleranzeige
       // stehen, obwohl die Komponente laengst wieder liest.
       status_clear_error();
     } else {
-      consecutive_failures_++;
-      ESP_LOGW(TAG, log_messages::DETECTION_FAILED, consecutive_failures_);
+      if (detect_failures_ == 0) {
+        detect_failure_since_ms_ = millis();
+      }
+      detect_failures_++;
+      ESP_LOGW(TAG, log_messages::DETECTION_FAILED, detect_failures_,
+               failure_series_seconds(detect_failure_since_ms_));
       
-      if (consecutive_failures_ > max_consecutive_failures_) {
+      if (detect_failures_ > max_consecutive_failures_) {
         // Hier stand mark_failed(). Das setzt das Poll-Intervall dauerhaft auf
         // SCHEDULER_DONT_RUN (core/scheduler.h:380-387) -- update() lief danach nie
         // wieder an. Damit war jede Erholung unerreichbar und die Diagnose-Entities
@@ -85,20 +103,28 @@ void UpsHidComponent::update() {
   // Normal data reading with active protocol
   if (read_ups_data()) {
     update_sensors();
-    consecutive_failures_ = 0;
+    read_failures_ = 0;
+    read_failure_since_ms_ = 0;
+    cycles_since_read_ = 0;
     last_successful_read_.store(millis(), std::memory_order_relaxed);
     status_clear_error();
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
   } else {
-    consecutive_failures_++;
-    ESP_LOGW(TAG, log_messages::READ_FAILED, consecutive_failures_);
+    if (read_failures_ == 0) {
+      read_failure_since_ms_ = millis();
+    }
+    read_failures_++;
+    ESP_LOGW(TAG, log_messages::READ_FAILED, read_failures_,
+             failure_series_seconds(read_failure_since_ms_));
     
-    if (consecutive_failures_ > max_consecutive_failures_) {
+    if (read_failures_ > max_consecutive_failures_) {
       ESP_LOGW(TAG, log_messages::RESETTING_PROTOCOL);
       active_protocol_.reset();  // Force protocol re-detection on next update
-      consecutive_failures_ = 0;
+      // Hier stand consecutive_failures_ = 0. Genau das machte die Anzeige im
+      // Dauerausfall unbrauchbar: sie sprang alle 60 s wieder auf 0. read_failures_
+      // bleibt jetzt stehen, bis ein Lesezyklus wirklich geglueckt ist.
     }
   }
 }
@@ -337,11 +363,18 @@ void UpsHidComponent::publish_usb_state() {
   // das wird nirgends auf true gesetzt (nur in cleanup() auf false) und stuende
   // dauerhaft auf 0. is_connected() des Transports ist die Bedingung, an der
   // update() oben tatsaechlich abbiegt -- und nur die beantwortet M5.
-  char suffix[48];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d fails=%u",
+  // rd und det sind die beiden getrennten Fehlerzaehler: rd zaehlt gescheiterte
+  // Lesezyklen, det gescheiterte Protokollerkennungen. Getrennt, weil beide Arten
+  // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
+  // 0 und 6 pendelte. cyc ist die Zahl der Polls seit dem letzten erfolgreichen
+  // Read -- die Groesse, die im Dauerausfall monoton waechst, egal wo es klemmt.
+  char suffix[96];
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
-           static_cast<unsigned>(consecutive_failures_));
+           static_cast<unsigned>(read_failures_),
+           static_cast<unsigned>(detect_failures_),
+           static_cast<unsigned>(cycles_since_read_));
   const std::string state = reason + suffix;
 
   // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu
