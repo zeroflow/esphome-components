@@ -14,6 +14,13 @@ class EatonProtocol : public UpsProtocolBase {
 
   bool detect() override;
   bool initialize() override;
+
+  // Scheibenweise Erkennung fuer den Wiederanlauf. Eine Scheibe ist genau ein
+  // Control-Transfer: eine der vier Report-IDs aus detect(), einmal als Feature- und
+  // einmal als Input-Report. Begruendung und Zeitbudget stehen bei der Umsetzung in
+  // protocol_eaton.cpp.
+  uint8_t detect_slice_count() const override;
+  bool detect_slice(uint8_t index) override;
   bool read_data(UpsData &data) override;
   DeviceInfo::DetectedProtocol get_protocol_type() const override { return DeviceInfo::PROTOCOL_EATON_HID; }
   std::string get_protocol_name() const override { return "Eaton HID"; }
@@ -48,6 +55,10 @@ class EatonProtocol : public UpsProtocolBase {
   bool set_reboot_delay(int seconds) override;
 
  private:
+  // Report-IDs, an denen detect() und detect_slice() das Geraet festmachen.
+  // Definition in protocol_eaton.cpp.
+  static const uint8_t DETECT_REPORT_IDS[4];
+
   // Report ID constants (based on NUT debug logs)
   static const uint8_t PRESENT_STATUS_REPORT_ID = 0x01;          // Status bitmap
   static const uint8_t VOLTAGE_STATUS_REPORT_ID = 0x03;          // Voltage too high/too low

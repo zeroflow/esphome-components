@@ -68,36 +68,27 @@ void UpsHidComponent::update() {
   
   // Check if protocol detection is needed
   if (!active_protocol_) {
-    ESP_LOGI(TAG, log_messages::ATTEMPTING_DETECTION);
-    if (detect_protocol()) {
-      ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
-      detect_failures_ = 0;
-      detect_failure_since_ms_ = 0;
-      // Gegenstueck zu status_set_error() unten: ohne das bliebe die Fehleranzeige
-      // stehen, obwohl die Komponente laengst wieder liest.
-      status_clear_error();
-    } else {
-      if (detect_failures_ == 0) {
-        detect_failure_since_ms_ = millis();
+    if (last_good_protocol_name_.empty()) {
+      // Erststart: es ist nicht bekannt, was am Bus haengt, also darf die Factory
+      // suchen. Nur hier ist der Generic-HID-Fallback ueberhaupt erreichbar -- und nur
+      // hier ist er richtig.
+      ESP_LOGI(TAG, log_messages::ATTEMPTING_DETECTION);
+      if (!detect_protocol()) {
+        note_detect_failure();
+        return;
       }
-      detect_failures_++;
-      ESP_LOGW(TAG, log_messages::DETECTION_FAILED, detect_failures_,
-               failure_series_seconds(detect_failure_since_ms_));
-      
-      if (detect_failures_ > max_consecutive_failures_) {
-        // Hier stand mark_failed(). Das setzt das Poll-Intervall dauerhaft auf
-        // SCHEDULER_DONT_RUN (core/scheduler.h:380-387) -- update() lief danach nie
-        // wieder an. Damit war jede Erholung unerreichbar und die Diagnose-Entities
-        // froren auf ihrem letzten Wert ein, obwohl genau dann jemand zusieht.
-        // status_set_error() meldet denselben Fehler nach aussen (Status-LED, API),
-        // laesst den Poller aber weiterlaufen. Der Aufruf ist selbst idempotent:
-        // set_status_flag_() kehrt frueh zurueck, wenn das Flag schon steht
-        // (component.cpp:294-296), es gibt also keinen Log-Sturm.
-        ESP_LOGE(TAG, log_messages::TOO_MANY_FAILURES);
-        status_set_error(LOG_STR("UPS-Protokollerkennung scheitert dauerhaft"));
-      }
+    } else if (!redetect_protocol_slice()) {
+      // Wiederanlauf laeuft noch (eine Scheibe je update()) oder wartet auf seine
+      // Sperrfrist. Fehlschlaege verbucht er selbst.
       return;
     }
+
+    ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
+    detect_failures_ = 0;
+    detect_failure_since_ms_ = 0;
+    // Gegenstueck zu status_set_error(): ohne das bliebe die Fehleranzeige stehen,
+    // obwohl die Komponente laengst wieder liest.
+    status_clear_error();
   }
   
   // Normal data reading with active protocol
@@ -117,17 +108,170 @@ void UpsHidComponent::update() {
       read_failure_since_ms_ = millis();
     }
     read_failures_++;
-    ESP_LOGW(TAG, log_messages::READ_FAILED, read_failures_,
-             failure_series_seconds(read_failure_since_ms_));
+    ESP_LOGW(TAG, log_messages::READ_FAILED, static_cast<unsigned>(read_failures_),
+             static_cast<unsigned>(failure_series_seconds(read_failure_since_ms_)));
     
-    if (read_failures_ > max_consecutive_failures_) {
-      ESP_LOGW(TAG, log_messages::RESETTING_PROTOCOL);
-      active_protocol_.reset();  // Force protocol re-detection on next update
-      // Hier stand consecutive_failures_ = 0. Genau das machte die Anzeige im
-      // Dauerausfall unbrauchbar: sie sprang alle 60 s wieder auf 0. read_failures_
-      // bleibt jetzt stehen, bis ein Lesezyklus wirklich geglueckt ist.
-    }
+    // Hier stand ein Protokoll-Reset nach sechs Fehlschlaegen, gefolgt von
+    // consecutive_failures_ = 0. Der Reset lief ueber die Factory und damit ueber den
+    // Generic-HID-Fallback, und das Nullsetzen machte die Anzeige im Dauerausfall
+    // unbrauchbar. Beides uebernimmt jetzt die Erholungsstufe 1 -- mit Sperrfrist,
+    // Versuchszaehler und gezielter Neuerkennung des zuletzt erfolgreichen Protokolls.
+    maybe_start_protocol_redetect();
   }
+}
+
+void UpsHidComponent::note_detect_failure() {
+  if (detect_failures_ == 0) {
+    detect_failure_since_ms_ = millis();
+  }
+  detect_failures_++;
+  ESP_LOGW(TAG, log_messages::DETECTION_FAILED, static_cast<unsigned>(detect_failures_),
+           static_cast<unsigned>(failure_series_seconds(detect_failure_since_ms_)));
+
+  if (detect_failures_ > max_consecutive_failures_) {
+    // Hier stand mark_failed(). Das setzt das Poll-Intervall dauerhaft auf
+    // SCHEDULER_DONT_RUN (core/scheduler.h:380-387) -- update() lief danach nie wieder
+    // an. Damit war jede Erholung unerreichbar und die Diagnose-Entities froren auf
+    // ihrem letzten Wert ein, obwohl genau dann jemand zusieht. status_set_error()
+    // meldet denselben Fehler nach aussen (Status-LED, API), laesst den Poller aber
+    // weiterlaufen. Der Aufruf ist idempotent: set_status_flag_() kehrt frueh zurueck,
+    // wenn das Flag schon steht (component.cpp:294-296), es gibt also keinen Log-Sturm.
+    ESP_LOGE(TAG, log_messages::TOO_MANY_FAILURES);
+    status_set_error(LOG_STR("UPS-Protokollerkennung scheitert dauerhaft"));
+  }
+}
+
+void UpsHidComponent::maybe_start_protocol_redetect() {
+  // Ohne einen gemerkten Protokollnamen gibt es nichts gezielt neu zu erkennen. Der
+  // Fall kann eigentlich nicht eintreten -- gelesen wird nur mit aktivem Protokoll, und
+  // das setzt eine erfolgreiche Erkennung voraus --, aber ein Reset ohne Namen wuerde
+  // update() in die Factory schicken und damit genau den Generic-HID-Fallback oeffnen,
+  // den diese Stufe ausschliessen soll.
+  if (last_good_protocol_name_.empty()) {
+    return;
+  }
+
+  // Ausloeser 1: 3 x update_interval ohne erfolgreichen Read. Zwei Bedingungen, weil
+  // "noch nie gelesen" als Alter UINT32_MAX liefert und die Stufe sonst schon beim
+  // ersten Fehlschlag nach dem Booten anliefe; die Zyklenzahl deckt genau diesen Fall.
+  if (cycles_since_read_ < recovery::STAGE1_TRIGGER_INTERVALS) {
+    return;
+  }
+  const uint32_t age_ms = millis_since_last_read();
+  const uint32_t trigger_ms = recovery::STAGE1_TRIGGER_INTERVALS * get_update_interval();
+  if (age_ms != UINT32_MAX && age_ms < trigger_ms) {
+    return;
+  }
+
+  // Ausloeser 2: der Transport meldet verbunden. Meldet er getrennt, ist Stufe 1
+  // wirkungslos -- ein frisches Protokollobjekt haette niemanden, mit dem es redet.
+  if (!transport_ || !transport_->is_connected()) {
+    return;
+  }
+
+  // Ausloeser 3: kein Control-Transfer in der Schwebe. Fuer Stufe 1 selbst waere das
+  // nicht zwingend, ein eingereihter EP0-Transfer sagt aber, dass der Bus haengt --
+  // dann ist ein neues Protokollobjekt die falsche Antwort, und der naechste Poll
+  // fragt ohnehin wieder.
+  const int inflight = transport_->inflight_control();
+  if (inflight != 0) {
+    ESP_LOGD(TAG, "Erholung Stufe 1 verschoben: %d Control-Transfer(s) noch in der Schwebe", inflight);
+    return;
+  }
+
+  // Sperrfrist der Stufe. Hier nur vorgeprueft, damit nicht umsonst ein
+  // funktionsfaehiges Protokollobjekt verworfen wird; verbucht wird der Anlauf in
+  // redetect_protocol_slice(), wenn der Durchgang wirklich beginnt.
+  if (!recovery_stage_due(RecoveryStage::REDETECT_PROTOCOL)) {
+    return;
+  }
+
+  ESP_LOGW(TAG, log_messages::RESETTING_PROTOCOL);
+  active_protocol_.reset();
+  redetect_protocol_.reset();
+  redetect_slice_ = 0;
+}
+
+bool UpsHidComponent::redetect_protocol_slice() {
+  if (!redetect_protocol_) {
+    // Anfang eines Durchgangs. Erst die Sperrfrist fragen: ohne sie liefe der
+    // Wiederanlauf ohne Pause im Kreis und verdeckte die hoeheren Stufen.
+    if (!recovery_stage_due(RecoveryStage::REDETECT_PROTOCOL)) {
+      return false;
+    }
+    recovery_stage_begin(RecoveryStage::REDETECT_PROTOCOL);
+
+    auto candidate = ProtocolFactory::create_by_name(last_good_protocol_name_, this);
+    if (!candidate) {
+      ESP_LOGE(TAG, "Wiederanlauf: Protokoll '%s' laesst sich nicht neu anlegen",
+               last_good_protocol_name_.c_str());
+      note_detect_failure();
+      return false;
+    }
+
+    // create_by_name() sucht ueber Namensteile und faellt am Ende auf die
+    // Fallback-Liste zurueck -- deren einziger Eintrag ist Generic HID. Der harte
+    // Namensvergleich schliesst das aus: was nicht exakt das zuletzt erfolgreiche
+    // Protokoll ist, wird verworfen. Damit ist der Generic-HID-Fallback auf dem
+    // Wiederanlaufpfad nicht erreichbar, egal wie sich die Registry noch entwickelt.
+    if (candidate->get_protocol_name() != last_good_protocol_name_) {
+      ESP_LOGE(TAG, "Wiederanlauf: Factory lieferte '%s' statt '%s' -- verworfen",
+               candidate->get_protocol_name().c_str(), last_good_protocol_name_.c_str());
+      note_detect_failure();
+      return false;
+    }
+
+    redetect_protocol_ = std::move(candidate);
+    redetect_slice_ = 0;
+    ESP_LOGI(TAG, "Wiederanlauf: erkenne '%s' in %u Scheiben neu (eine je Poll)",
+             last_good_protocol_name_.c_str(),
+             static_cast<unsigned>(redetect_protocol_->detect_slice_count()));
+  }
+
+  const uint8_t slices = redetect_protocol_->detect_slice_count();
+  const uint8_t slice = redetect_slice_;
+  redetect_slice_++;
+
+  // Genau eine Scheibe. Mehr darf es nicht sein: der Loop-Task ist am Task-Watchdog
+  // angemeldet (5 s, PANIC=y) und wird waehrend eines update() nicht gefuettert.
+  if (redetect_protocol_->detect_slice(slice)) {
+    if (!redetect_protocol_->initialize()) {
+      ESP_LOGE(TAG, "Wiederanlauf: Initialisierung von '%s' gescheitert",
+               last_good_protocol_name_.c_str());
+      redetect_protocol_.reset();
+      redetect_slice_ = 0;
+      note_detect_failure();
+      return false;
+    }
+
+    active_protocol_ = std::move(redetect_protocol_);
+    redetect_slice_ = 0;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      ups_data_.device.detected_protocol = active_protocol_->get_protocol_type();
+    }
+    ESP_LOGI(TAG, "Wiederanlauf: '%s' in Scheibe %u wieder erkannt",
+             last_good_protocol_name_.c_str(), static_cast<unsigned>(slice));
+    return true;
+  }
+
+  if (redetect_slice_ >= slices) {
+    // Durchgang ohne Treffer. Kandidat verwerfen; der naechste Durchgang startet erst
+    // nach der Sperrfrist der Stufe.
+    //
+    // Ehrliche Erwartung: EatonProtocol haelt praktisch keinen Zustand -- ein
+    // verdorbenes Protokollobjekt ist fuer die beobachteten Ausfaelle die
+    // unwahrscheinlichste Erklaerung. Diese Stufe steht nur deshalb zuerst, weil sie
+    // fast nichts kostet und nichts kaputtmachen kann. Bringt sie nichts, ist das der
+    // Normalfall und kein Fehler in ihr; dann sind die Stufen 2 bis 4 an der Reihe.
+    ESP_LOGW(TAG, "Wiederanlauf: '%s' hat in keiner der %u Scheiben geantwortet",
+             last_good_protocol_name_.c_str(), static_cast<unsigned>(slices));
+    redetect_protocol_.reset();
+    redetect_slice_ = 0;
+    note_detect_failure();
+  }
+
+  return false;
 }
 
 bool UpsHidComponent::recovery_stage_due(RecoveryStage stage) const {
@@ -345,7 +489,12 @@ bool UpsHidComponent::detect_protocol() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     ups_data_.device.detected_protocol = active_protocol_->get_protocol_type();
   }
-  
+
+  // Ab jetzt ist bekannt, was am Bus haengt. Ein spaeterer Wiederanlauf baut gezielt
+  // dieses Protokoll neu auf und laesst die Factory nicht noch einmal suchen -- sie
+  // wuerde am Ende den Generic-HID-Fallback anbieten.
+  last_good_protocol_name_ = active_protocol_->get_protocol_name();
+
   return true;
 }
 

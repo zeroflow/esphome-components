@@ -54,7 +54,7 @@ public:
     // Control-Transfers. Ein usb_host_device_close() mit eingereihtem EP0-Transfer
     // laeuft sicher in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058) -- der
     // Zaehler ist die Vorbedingung fuer jedes Schliessen im Erholungspfad.
-    int inflight_control() const { return inflight_control_.load(std::memory_order_acquire); }
+    int inflight_control() const override { return inflight_control_.load(std::memory_order_acquire); }
 
 private:
     // USB device structure

@@ -59,6 +59,15 @@ public:
     // und die billige Erholungsstufe genuegt. Bei 0 ist das Geraet auch fuer den
     // Stack weg, dann hilft nur der Port-Zyklus.
     virtual int device_count() const = 0;
+
+    // Anzahl der beim Host-Stack eingereihten, noch nicht abgeschlossenen
+    // Control-Transfers. Vorbedingung jeder Erholungsstufe, die am Geraet oder am
+    // Port ruettelt: ein usb_host_device_close() mit eingereihtem EP0-Transfer
+    // laeuft sicher in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058).
+    // Steht hier in der Schnittstelle und nicht nur in Esp32UsbTransport, weil der
+    // Ausloeser der Erholung in der Komponente sitzt und die nur die Schnittstelle
+    // kennt.
+    virtual int inflight_control() const = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

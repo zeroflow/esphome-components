@@ -254,6 +254,23 @@ namespace esphome
       // nicht -- ohne dieses Feld wuesste der naechste Aufruf nicht, dass er mitten in
       // einem Anlauf steckt.
       RecoveryStage recovery_stage_{RecoveryStage::NONE};
+
+      // Name des zuletzt erfolgreich erkannten Protokolls. Der Wiederanlauf baut
+      // gezielt dieses Protokoll neu auf, statt die Factory noch einmal suchen zu
+      // lassen: create_for_vendor() probiert nach den Vendor-Protokollen die
+      // Fallback-Liste, und der einzige Eintrag darin ist Generic HID -- das laeuft auf
+      // Eaton-Geraeten in den Task-Watchdog, weil einzelne Report-IDs nie antworten
+      // (eaton-ellipse-eco.yaml:60-66). Solange das Feld leer ist, hat es noch nie eine
+      // erfolgreiche Erkennung gegeben; dann ist die Factory richtig, denn dann ist gar
+      // nicht bekannt, was am Bus haengt.
+      std::string last_good_protocol_name_;
+
+      // Zustand der scheibenweisen Neuerkennung (Stufe 1). Der Kandidat wird ueber
+      // mehrere update()-Aufrufe hinweg gehalten und erst nach einer erfolgreichen
+      // Scheibe nach active_protocol_ uebernommen. Bis dahin bleibt active_protocol_
+      // leer -- niemand soll ueber ein halb aufgebautes Protokollobjekt lesen.
+      std::unique_ptr<UpsProtocolBase> redetect_protocol_;
+      uint8_t redetect_slice_{0};
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
@@ -311,6 +328,19 @@ namespace esphome
       bool has_active_timers() const;
       void set_fast_polling_mode(bool enable);
       
+      // Erholungsstufe 1: prueft die Ausloeser und verwirft bei Bedarf das aktive
+      // Protokollobjekt. Die eigentliche Arbeit macht redetect_protocol_slice() in den
+      // folgenden update()-Aufrufen.
+      void maybe_start_protocol_redetect();
+
+      // Genau eine Scheibe der gezielten Neuerkennung, hoechstens ein Control-Transfer.
+      // Liefert erst dann true, wenn active_protocol_ wieder steht.
+      bool redetect_protocol_slice();
+
+      // Einen gescheiterten Erkennungsversuch verbuchen (Zaehler, Zeitstempel, ab der
+      // Schwelle die Fehlermeldung nach aussen).
+      void note_detect_failure();
+
       // ---- Erholung: Buchfuehrung (siehe RecoveryStage oben) ----
       // true, wenn die Stufe jetzt anlaufen darf, also ihre Sperrfrist abgelaufen ist.
       bool recovery_stage_due(RecoveryStage stage) const;
@@ -360,6 +390,20 @@ namespace esphome
 
       virtual bool detect() = 0;
       virtual bool initialize() = 0;
+
+      // Scheibenweise Erkennung fuer den Wiederanlauf nach einem Ausfall.
+      //
+      // detect() probiert mehrere Report-IDs am Stueck und blockiert dabei so lange,
+      // wie das Geraet braucht. Auf dem Loop-Task ist das im Ausfall toedlich: der
+      // Task-Watchdog steht auf 5 s mit PANIC=y (esphome/components/esp32/hal.cpp:47-54)
+      // und wird waehrend eines update() von niemandem gefuettert. Deshalb zerlegt der
+      // Wiederanlauf die Erkennung in Scheiben und fuehrt je update() genau eine aus.
+      //
+      // Die Vorgabe bildet das alte Verhalten ab: eine einzige Scheibe, die detect()
+      // ruft. Ein Protokoll, dessen detect() blockieren kann, sollte das ueberschreiben
+      // -- EatonProtocol tut es.
+      virtual uint8_t detect_slice_count() const { return 1; }
+      virtual bool detect_slice(uint8_t index) { return index == 0 ? this->detect() : false; }
       virtual bool read_data(UpsData &data) = 0;
       virtual DeviceInfo::DetectedProtocol get_protocol_type() const = 0;
       virtual std::string get_protocol_name() const = 0;

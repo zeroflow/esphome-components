@@ -26,6 +26,14 @@ namespace timing {
     static constexpr uint32_t USB_CLIENT_EVENT_TIMEOUT_MS = 100;       // 100ms for event polling
 }
 
+// ==================== Erholung nach einem USB-Ausfall ====================
+namespace recovery {
+    // Stufe 1 (Protokoll gezielt neu erkennen) laeuft an, wenn so viele Poll-Intervalle
+    // ohne einen erfolgreichen Lesezyklus vergangen sind. Bei update_interval: 10s sind
+    // das die 30 s aus docs/hid-robustheit.md, Abschnitt 5.
+    static constexpr uint32_t STAGE1_TRIGGER_INTERVALS = 3;
+}
+
 // ==================== Protocol Limits ====================
 namespace limits {
     static constexpr uint32_t MAX_CONSECUTIVE_FAILURES = 5;
@@ -302,7 +310,7 @@ namespace log_messages {
     // wird nicht mehr stillgelegt, sie meldet den Fehler nur noch (status_set_error).
     static constexpr const char* TOO_MANY_FAILURES = "Too many consecutive protocol detection failures - reporting error, poller keeps running";
     static constexpr const char* READ_FAILED = "Failed to read UPS data (read failure #%u, series running %u s)";
-    static constexpr const char* RESETTING_PROTOCOL = "Too many consecutive read failures - resetting protocol to retry detection";
+    static constexpr const char* RESETTING_PROTOCOL = "No successful read for 3 poll intervals - recovery stage 1: re-detecting the last known protocol";
     static constexpr const char* NO_PARENT_COMPONENT = "No UPS HID parent component set";
 }
 

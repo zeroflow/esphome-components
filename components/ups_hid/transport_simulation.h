@@ -41,6 +41,11 @@ public:
     std::string get_connection_reason() const override;
     int device_count() const override;
 
+    // Es gibt keinen Host-Stack, bei dem etwas eingereiht sein koennte. 0 ist damit
+    // nicht "unbekannt", sondern gesichert -- jede Vorbedingung, die auf 0 wartet,
+    // ist in der Simulation immer erfuellt.
+    int inflight_control() const override { return 0; }
+
 private:
     bool connected_{false};
     bool initialized_{false};

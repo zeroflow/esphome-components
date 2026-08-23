@@ -17,6 +17,17 @@ namespace ups_hid {
 
 static const char *const EATON_TAG = "ups_hid.eaton_hid";
 
+// Report-IDs, an denen die Erkennung das Geraet festmacht (aus den NUT-Debuglogs).
+// Bewusst eine gemeinsame Quelle fuer detect() und detect_slice(): liefen die beiden
+// Listen auseinander, erkaennte der Wiederanlauf ein Geraet nicht wieder, das beim
+// Start problemlos erkannt wurde.
+const uint8_t EatonProtocol::DETECT_REPORT_IDS[4] = {
+  BATTERY_RUNTIME_REPORT_ID,
+  PRESENT_STATUS_REPORT_ID,
+  OUTPUT_VOLTAGE_REPORT_ID,
+  BATTERY_SYSTEM_REPORT_ID
+};
+
 // Present Status bitmasks
 static const uint8_t EATON_PRESENT_AC_PRESENT               = 0x01;
 static const uint8_t EATON_PRESENT_BELOW_REMAINING_CAPACITY = 0x02;
@@ -39,18 +50,9 @@ bool EatonProtocol::detect() {
   // Give device time to initialize after connection (same as APC)
   vTaskDelay(pdMS_TO_TICKS(timing::USB_INITIALIZATION_DELAY_MS));
 
-  // Test multiple report IDs that are known to work with Eaton devices
-  // Based on NUT debug logs
-  const uint8_t test_report_ids[] = {
-    BATTERY_RUNTIME_REPORT_ID,
-    PRESENT_STATUS_REPORT_ID,
-    OUTPUT_VOLTAGE_REPORT_ID,
-    BATTERY_SYSTEM_REPORT_ID
-  };
-
   HidReport test_report;
 
-  for (uint8_t report_id : test_report_ids) {
+  for (uint8_t report_id : DETECT_REPORT_IDS) {
     // Check device connection before each report attempt
     if (!parent_->is_device_connected()) {
       ESP_LOGD(EATON_TAG, "Device disconnected during protocol detection");
@@ -70,6 +72,52 @@ bool EatonProtocol::detect() {
   }
 
   ESP_LOGD(EATON_TAG, "Eaton HID protocol not detected");
+  return false;
+}
+
+uint8_t EatonProtocol::detect_slice_count() const {
+  // Zwei Scheiben je Report-ID: erst als Feature-Report, dann -- wenn der schweigt --
+  // als Input-Report. Genau diese beiden Versuche macht read_hid_report() sonst
+  // hintereinander; hier bekommt jeder seinen eigenen update()-Aufruf.
+  return sizeof(DETECT_REPORT_IDS) * 2;
+}
+
+bool EatonProtocol::detect_slice(uint8_t index) {
+  if (index >= detect_slice_count()) {
+    return false;
+  }
+
+  if (!parent_->is_device_connected()) {
+    ESP_LOGD(EATON_TAG, "Wiederanlauf: Geraet nicht verbunden, Scheibe %u entfaellt", index);
+    return false;
+  }
+
+  const uint8_t report_id = DETECT_REPORT_IDS[index / 2];
+  const uint8_t report_type = (index % 2 == 0) ? HID_REPORT_TYPE_FEATURE : HID_REPORT_TYPE_INPUT;
+
+  // Bewusst nicht read_hid_report(): das arbeitet mit parent_->get_protocol_timeout()
+  // -- konfiguriert sind 15 s -- und macht beide Versuche am Stueck. Das sind bis zu
+  // 30 s Blockade fuer eine einzige Report-ID auf dem Loop-Task, und der Task-Watchdog
+  // steht auf 5 s mit PANIC=y. Der Erkennungspfad bekommt deshalb sein eigenes, kleines
+  // Budget: genau ein Control-Transfer mit hoechstens 1 s. Die Grenze haelt, weil
+  // hid_get_report() intern auf einem Semaphor mit genau diesem Timeout wartet
+  // (transport_esp32.cpp: xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms))).
+  //
+  // Auch der vTaskDelay() aus detect() entfaellt: zwischen zwei Scheiben liegt ein
+  // volles Poll-Intervall, das ist um Groessenordnungen mehr, als das Geraet zum
+  // Sortieren braucht.
+  uint8_t buffer[limits::MAX_HID_REPORT_SIZE];
+  size_t buffer_len = sizeof(buffer);
+  esp_err_t ret = parent_->hid_get_report(report_type, report_id, buffer, &buffer_len,
+                                          timing::USB_CONTROL_TRANSFER_TIMEOUT_MS);
+  if (ret == ESP_OK && buffer_len > 0) {
+    ESP_LOGI(EATON_TAG, "Wiederanlauf: Eaton HID ueber Report 0x%02X (Typ 0x%02X, %zu Byte) erkannt",
+             report_id, report_type, buffer_len);
+    return true;
+  }
+
+  ESP_LOGD(EATON_TAG, "Wiederanlauf: Scheibe %u (Report 0x%02X, Typ 0x%02X) ohne Antwort: %s",
+           index, report_id, report_type, esp_err_to_name(ret));
   return false;
 }
 
