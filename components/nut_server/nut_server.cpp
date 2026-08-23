@@ -1001,7 +1001,13 @@ std::vector<std::string> NutServerComponent::split_args(const std::string &args)
     // Handle quoted strings
     if (token.front() == '"') {
       std::string quoted = token.substr(1);
-      if (quoted.back() != '"') {
+      // Ein Token, das nur aus dem oeffnenden Anfuehrungszeichen besteht, laesst
+      // quoted leer -- back() waere darauf undefiniert. Da lesende Kommandos
+      // ohne Anmeldung beantwortet werden, genuegte dafuer ein 'GET VAR "' von
+      // beliebiger Stelle im Netz. Der Fall gehoert in denselben Zweig wie ein
+      // noch nicht geschlossenes Zitat: bis zum naechsten Anfuehrungszeichen
+      // weiterlesen, notfalls bis zum Ende der Zeile.
+      if (quoted.empty() || quoted.back() != '"') {
         std::string rest;
         std::getline(iss, rest, '"');
         quoted += rest;
