@@ -348,6 +348,17 @@ namespace sensor_type {
     // Zaehler dieser Komponente im NVS und nicht im RAM: ein Zaehler, der genau das
     // Ereignis zaehlen soll, das den RAM loescht, waere im RAM wertlos.
     static constexpr const char* USB_RECOVERY_REBOOTS = "usb_recovery_reboots";
+    // Fehlerzaehler je Erholungsstufe (DIAG-01), gespeist aus
+    // get_recovery_total_attempts(). An welcher Stufe die Leiter haengenbleibt, war bis
+    // hierher nur aus dem Boot-Log zu lesen, das ein Neustart loescht -- genau die Luecke,
+    // die den Ausfall vom 2026-08-23 unaufklaerbar gemacht hat.
+    static constexpr const char* RECOVERY_ERRORS_STAGE1 = "recovery_errors_stage1";
+    static constexpr const char* RECOVERY_ERRORS_STAGE2 = "recovery_errors_stage2";
+    // Fuer Stufe 3 gibt es ausdruecklich keinen eigenen Zaehler: sie wird auf dieser
+    // Hardware gar nicht gebaut (UPS_HID_ENABLE_PORT_POWER_CYCLE, Default 0, siehe
+    // ups_hid.h). Ihr bestehender Zaehler USB_RECOVERY_CYCLES bleibt als Bestandsentity
+    // erhalten, bekommt aber kein DIAG-01-Gegenstueck.
+    static constexpr const char* RECOVERY_ERRORS_STAGE4 = "recovery_errors_stage4";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================

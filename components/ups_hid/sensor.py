@@ -192,6 +192,24 @@ SENSOR_TYPES = {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
     },
+    # Fehlerzaehler je Erholungsstufe (DIAG-01), gespeist aus
+    # get_recovery_total_attempts(). total_increasing aus demselben Grund wie
+    # usb_recovery_cycles/usb_recovery_reboots oben: der Wert ist total_attempts, nicht
+    # attempts, und steigt deshalb ueber die gesamte Laufzeit monoton.
+    "recovery_errors_stage1": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
+        "accuracy_decimals": 0,
+    },
+    "recovery_errors_stage2": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
+        "accuracy_decimals": 0,
+    },
+    # Stufe 3 entfaellt hier bewusst -- sie wird auf dieser Hardware gar nicht gebaut
+    # (UPS_HID_ENABLE_PORT_POWER_CYCLE, Default 0).
+    "recovery_errors_stage4": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
+        "accuracy_decimals": 0,
+    },
 }
 
 

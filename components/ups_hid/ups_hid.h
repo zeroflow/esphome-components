@@ -224,7 +224,19 @@ namespace esphome
       // Millisekunden seit dem letzten erfolgreichen Lesezyklus. UINT32_MAX, solange es
       // noch keinen gab -- damit ist "nie gelesen" nicht von "gerade gelesen" zu verwechseln.
       uint32_t millis_since_last_read() const;
-      
+
+      // Fehlerzaehler einer einzelnen Erholungsstufe, ueber die gesamte Laufzeit (DIAG-01).
+      // Liest bewusst total_attempts und nicht attempts: recovery_reset() loescht attempts
+      // nach jedem erfolgreichen Lesezyklus, unter state_class: total_increasing waere ein
+      // Wert, der zwischendurch auf 0 faellt, unbrauchbar -- HA deutete jeden erfolgreichen
+      // Read als Zaehlerneustart. total_attempts steigt monoton und wird nie geloescht.
+      // Ohne Lock wie millis_since_last_read(): recovery_[] wird ausschliesslich im
+      // Loop-Task geschrieben, dieser Getter laeuft im selben Task.
+      uint32_t get_recovery_total_attempts(RecoveryStage stage) const {
+        const uint8_t idx = static_cast<uint8_t>(stage);
+        return (idx == 0 || idx >= RECOVERY_STAGE_COUNT) ? 0 : recovery_[idx].total_attempts;
+      }
+
       // Convenient state getters for lambda expressions (no sensor entities required)
       bool is_online() const;
       bool is_on_battery() const;  

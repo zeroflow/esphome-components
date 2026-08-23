@@ -2189,6 +2189,17 @@ void UpsHidComponent::publish_diagnostics() {
   // einziger Zaehler dieser Komponente aus dem NVS -- ein Zaehler im RAM koennte genau
   // das Ereignis nicht zaehlen, das er beschreibt.
   publish(sensor_type::USB_RECOVERY_REBOOTS, static_cast<float>(reboot_budget_.total));
+
+  // Fehlerzaehler je Erholungsstufe (DIAG-01): an welcher Stufe die Leiter haengenbleibt,
+  // war bisher nur aus dem Boot-Log zu lesen, das ein Neustart loescht. Stufe 3 fehlt
+  // hier bewusst -- sie wird auf dieser Hardware gar nicht gebaut (siehe
+  // RECOVERY_ERRORS_STAGE4-Kommentar in constants_ups.h).
+  publish(sensor_type::RECOVERY_ERRORS_STAGE1,
+          static_cast<float>(get_recovery_total_attempts(RecoveryStage::REDETECT_PROTOCOL)));
+  publish(sensor_type::RECOVERY_ERRORS_STAGE2,
+          static_cast<float>(get_recovery_total_attempts(RecoveryStage::REOPEN_DEVICE)));
+  publish(sensor_type::RECOVERY_ERRORS_STAGE4,
+          static_cast<float>(get_recovery_total_attempts(RecoveryStage::REBOOT)));
 #endif  // USE_SENSOR
 }
 
