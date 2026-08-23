@@ -107,6 +107,7 @@ void UpsHidComponent::update() {
     read_failure_since_ms_ = 0;
     cycles_since_read_ = 0;
     last_successful_read_.store(millis(), std::memory_order_relaxed);
+    recovery_reset();
     status_clear_error();
     
     // Check for timer updates (fast polling during countdowns)
@@ -126,6 +127,61 @@ void UpsHidComponent::update() {
       // Dauerausfall unbrauchbar: sie sprang alle 60 s wieder auf 0. read_failures_
       // bleibt jetzt stehen, bis ein Lesezyklus wirklich geglueckt ist.
     }
+  }
+}
+
+bool UpsHidComponent::recovery_stage_due(RecoveryStage stage) const {
+  const uint8_t idx = static_cast<uint8_t>(stage);
+  if (idx == 0 || idx >= RECOVERY_STAGE_COUNT) {
+    return false;  // NONE ist keine Stufe, die anlaufen koennte.
+  }
+
+  const RecoveryPolicy &policy = RECOVERY_POLICY[idx];
+  const RecoveryState &state = recovery_[idx];
+
+  if (state.last_attempt_ms == 0) {
+    return true;  // noch nie versucht
+  }
+
+  // Nach max_attempts erfolglosen Anlaeufen tritt die Stufe zurueck: sie versucht es
+  // weiter, aber im grossen Abstand, damit die naechste Stufe zum Zug kommt und der
+  // Bus nicht dauerhaft mit wirkungslosen Anlaeufen belegt wird.
+  const uint32_t wait = state.attempts >= policy.max_attempts ? policy.backoff_ms : policy.cooldown_ms;
+
+  // Vorzeichenlose Subtraktion, damit der Ueberlauf von millis() nach 49 Tagen die
+  // Sperrfrist nicht dauerhaft blockiert.
+  return (millis() - state.last_attempt_ms) >= wait;
+}
+
+void UpsHidComponent::recovery_stage_begin(RecoveryStage stage) {
+  const uint8_t idx = static_cast<uint8_t>(stage);
+  if (idx == 0 || idx >= RECOVERY_STAGE_COUNT) {
+    return;
+  }
+
+  RecoveryState &state = recovery_[idx];
+  state.last_attempt_ms = millis();
+  state.attempts++;
+  state.total_attempts++;
+  recovery_stage_ = stage;
+
+  ESP_LOGW(TAG, "Erholung Stufe %u laeuft an (Anlauf %u seit dem letzten Erfolg, %u insgesamt)",
+           static_cast<unsigned>(idx), static_cast<unsigned>(state.attempts),
+           static_cast<unsigned>(state.total_attempts));
+}
+
+void UpsHidComponent::recovery_reset() {
+  if (recovery_stage_ != RecoveryStage::NONE) {
+    ESP_LOGI(TAG, "Erholung beendet: Stufe %u hat gewirkt", static_cast<unsigned>(recovery_stage_));
+  }
+  recovery_stage_ = RecoveryStage::NONE;
+
+  // attempts und last_attempt_ms zuruecksetzen, total_attempts bewusst nicht: nur so
+  // bleibt in der Historie sichtbar, wie oft die Erholung ueber die Laufzeit
+  // ueberhaupt gebraucht wurde.
+  for (uint8_t idx = 0; idx < RECOVERY_STAGE_COUNT; idx++) {
+    recovery_[idx].attempts = 0;
+    recovery_[idx].last_attempt_ms = 0;
   }
 }
 
@@ -368,13 +424,18 @@ void UpsHidComponent::publish_usb_state() {
   // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
   // 0 und 6 pendelte. cyc ist die Zahl der Polls seit dem letzten erfolgreichen
   // Read -- die Groesse, die im Dauerausfall monoton waechst, egal wo es klemmt.
+  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 ueber die gesamte
+  // Laufzeit". Der zweite Wert wird nie zurueckgesetzt und beantwortet damit die
+  // Frage, ob sich das Geraet schon einmal von selbst gefangen hat.
   char suffix[96];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u",
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
            static_cast<unsigned>(read_failures_),
            static_cast<unsigned>(detect_failures_),
-           static_cast<unsigned>(cycles_since_read_));
+           static_cast<unsigned>(cycles_since_read_),
+           static_cast<unsigned>(recovery_stage_),
+           static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts));
   const std::string state = reason + suffix;
 
   // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu

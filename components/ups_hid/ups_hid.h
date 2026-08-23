@@ -62,6 +62,65 @@ namespace esphome
     class UpsProtocolBase;
     class IUsbTransport;
 
+    // ==================== Erholung nach einem USB-Ausfall ====================
+    //
+    // Die Stufen eskalieren: jede greift tiefer in den USB-Stack ein als die vorige,
+    // kostet mehr und wird erst versucht, wenn die billigeren nichts gebracht haben.
+    // Der Zahlenwert ist zugleich der Index in UpsHidComponent::recovery_ und in
+    // RECOVERY_POLICY -- die Reihenfolge darf deshalb nicht umsortiert werden.
+    //
+    // Umgesetzt ist bisher nur Stufe 1. Die Stufen 2 bis 4 stehen hier schon, weil sie
+    // dieselbe Buchfuehrung benutzen werden; Herleitung und genaue Abfolge stehen in
+    // docs/hid-robustheit.md, Abschnitt 5.
+    enum class RecoveryStage : uint8_t {
+      NONE = 0,               // kein Ausfall erkannt, keine Stufe laeuft
+      REDETECT_PROTOCOL = 1,  // Protokollobjekt gezielt neu aufbauen (Loop-Task, in Scheiben)
+      REOPEN_DEVICE = 2,      // Interface freigeben, Geraet schliessen und neu oeffnen (usb_client_task)
+      PORT_POWER_CYCLE = 3,   // Root-Port stromlos schalten und wieder einschalten (usb_lib_task)
+      REBOOT = 4,             // App.safe_reboot()
+    };
+    static constexpr uint8_t RECOVERY_STAGE_COUNT = 5;  // NONE mitgezaehlt
+
+    // Regelwerk je Stufe.
+    //
+    // cooldown_ms verhindert, dass eine Stufe, die nichts bringt, in einer
+    // Endlosschleife laeuft und die naechste damit verdeckt. max_attempts sagt, nach
+    // wie vielen erfolglosen Anlaeufen sie zugunsten der naechsten zurueckzutreten hat.
+    // backoff_ms ist der Abstand danach: gross, aber nie unendlich -- endgueltiges
+    // Aufgeben waere genau der Zustand, den dieser Zyklus beseitigen soll, und solange
+    // die hoeheren Stufen noch fehlen, ist der langsame Wiederholversuch das Beste,
+    // was zur Verfuegung steht.
+    struct RecoveryPolicy {
+      uint32_t cooldown_ms;
+      uint32_t max_attempts;
+      uint32_t backoff_ms;
+    };
+
+    // Werte je Stufe, Index == Stufennummer.
+    //
+    // Stufe 1: 60 s Abstand, hoechstens zwei Anlaeufe. Damit ist die Ausloesebedingung
+    //   der Stufe 2 aus docs/hid-robustheit.md ("Stufe 1 zweimal ohne Erfolg") bereits
+    //   vorhanden, wenn Task 5 sie braucht.
+    // Stufen 2 bis 4: aus docs/hid-robustheit.md, Abschnitt 5 uebernommen -- Stufe 3
+    //   hoechstens ein Zyklus je 10 min, Stufe 4 hoechstens zwei Neustarts mit 10 min
+    //   Abstand. Sie sind noch nicht in Betrieb; die Tasks 6 und 7 bestaetigen sie.
+    static constexpr RecoveryPolicy RECOVERY_POLICY[RECOVERY_STAGE_COUNT] = {
+        {0, 0, 0},                     // NONE -- Platzhalter, nie benutzt
+        {60000, 2, 600000},            // REDETECT_PROTOCOL
+        {90000, 2, 600000},            // REOPEN_DEVICE      (Task 5)
+        {600000, 2, 3600000},          // PORT_POWER_CYCLE   (Task 6)
+        {600000, 2, 86400000},         // REBOOT             (Task 7)
+    };
+
+    // Buchfuehrung je Stufe. Getrennt gefuehrt, damit ein Anlauf der einen Stufe die
+    // Vorgeschichte der anderen nicht loescht -- genau das war der Fehler des
+    // gemeinsamen consecutive_failures_.
+    struct RecoveryState {
+      uint32_t last_attempt_ms{0};  // millis() des letzten Anlaufs; 0 = noch keiner
+      uint32_t attempts{0};         // Anlaeufe seit dem letzten erfolgreichen Read
+      uint32_t total_attempts{0};   // ueber die gesamte Laufzeit; reine Historie, wird nie geloescht
+    };
+
     class UpsHidComponent : public PollingComponent
     {
     public:
@@ -184,6 +243,17 @@ namespace esphome
       uint32_t cycles_since_read_{0};
 
       uint32_t max_consecutive_failures_{5};  // Limit re-detection attempts
+
+      // Zustand der Erholung. Index == Stufennummer, Eintrag 0 (NONE) bleibt leer.
+      // Die Stufen 2 bis 4 (Tasks 5 bis 7) schreiben in dieselben Felder; sie brauchen
+      // dafuer nichts als recovery_stage_due()/recovery_stage_begin() und ihren eigenen
+      // Eintrag in RECOVERY_POLICY.
+      RecoveryState recovery_[RECOVERY_STAGE_COUNT];
+      // Stufe, die gerade laeuft. Eine Stufe kann sich ueber mehrere update()-Aufrufe
+      // ziehen (Stufe 1 arbeitet in Scheiben), deshalb reicht ein blosser Zeitstempel
+      // nicht -- ohne dieses Feld wuesste der naechste Aufruf nicht, dass er mitten in
+      // einem Anlauf steckt.
+      RecoveryStage recovery_stage_{RecoveryStage::NONE};
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
@@ -241,6 +311,15 @@ namespace esphome
       bool has_active_timers() const;
       void set_fast_polling_mode(bool enable);
       
+      // ---- Erholung: Buchfuehrung (siehe RecoveryStage oben) ----
+      // true, wenn die Stufe jetzt anlaufen darf, also ihre Sperrfrist abgelaufen ist.
+      bool recovery_stage_due(RecoveryStage stage) const;
+      // Anlauf verbuchen und die Stufe als laufend merken.
+      void recovery_stage_begin(RecoveryStage stage);
+      // Nach einem erfolgreichen Lesezyklus: alle Stufen auf Anfang. total_attempts
+      // bleibt stehen, das ist die Historie ueber die gesamte Laufzeit.
+      void recovery_reset();
+
       // Error rate limiting helpers
       bool should_log_error(ErrorRateLimit& limiter);
       void log_suppressed_errors(ErrorRateLimit& limiter);
