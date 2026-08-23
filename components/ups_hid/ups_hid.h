@@ -271,6 +271,9 @@ namespace esphome
       // leer -- niemand soll ueber ein halb aufgebautes Protokollobjekt lesen.
       std::unique_ptr<UpsProtocolBase> redetect_protocol_;
       uint8_t redetect_slice_{0};
+      // Damit "Protokoll kennt kein Scheibenverfahren" nicht bei jedem Poll im Log
+      // steht. Wird von recovery_reset() zurueckgesetzt.
+      bool redetect_unsupported_logged_{false};
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
@@ -328,6 +331,11 @@ namespace esphome
       bool has_active_timers() const;
       void set_fast_polling_mode(bool enable);
       
+      // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() gerufen,
+      // damit kein Zweig die Ausloeser der Stufen verdecken kann. Die Tasks 5 bis 7
+      // haengen ihre Stufen hier an, nicht an einem einzelnen Zweig.
+      void evaluate_recovery();
+
       // Erholungsstufe 1: prueft die Ausloeser und verwirft bei Bedarf das aktive
       // Protokollobjekt. Die eigentliche Arbeit macht redetect_protocol_slice() in den
       // folgenden update()-Aufrufen.
@@ -346,6 +354,9 @@ namespace esphome
       bool recovery_stage_due(RecoveryStage stage) const;
       // Anlauf verbuchen und die Stufe als laufend merken.
       void recovery_stage_begin(RecoveryStage stage);
+      // Durchlauf als beendet verbuchen. Ab hier laeuft die Sperrfrist -- sie ist die
+      // Pause zwischen zwei Durchlaeufen, nicht die Zeit ab deren Beginn.
+      void recovery_stage_end(RecoveryStage stage);
       // Nach einem erfolgreichen Lesezyklus: alle Stufen auf Anfang. total_attempts
       // bleibt stehen, das ist die Historie ueber die gesamte Laufzeit.
       void recovery_reset();
@@ -399,11 +410,16 @@ namespace esphome
       // und wird waehrend eines update() von niemandem gefuettert. Deshalb zerlegt der
       // Wiederanlauf die Erkennung in Scheiben und fuehrt je update() genau eine aus.
       //
-      // Die Vorgabe bildet das alte Verhalten ab: eine einzige Scheibe, die detect()
-      // ruft. Ein Protokoll, dessen detect() blockieren kann, sollte das ueberschreiben
-      // -- EatonProtocol tut es.
-      virtual uint8_t detect_slice_count() const { return 1; }
-      virtual bool detect_slice(uint8_t index) { return index == 0 ? this->detect() : false; }
+      // Die Vorgabe meldet ehrlich "kein Scheibenverfahren" (Scheibenzahl 0). Frueher
+      // stand hier eine Scheibe, die den vollen detect() rief -- das bildete zwar das
+      // alte Verhalten ab, verlegte aber genau die Blockade auf den Loop-Task, die die
+      // Scheiben vermeiden sollen: fuer APC, CyberPower und Generic HID sind das
+      // Dutzende Sekunden gegen ein 5-s-Watchdogfenster. Ein Protokoll ohne eigene
+      // Zerlegung laesst die Erholungsstufe 1 jetzt einfach aus; die teureren Stufen
+      // greifen ohnehin unabhaengig davon. Wer die Stufe fuer sein Protokoll haben
+      // will, ueberschreibt beides -- EatonProtocol tut es.
+      virtual uint8_t detect_slice_count() const { return 0; }
+      virtual bool detect_slice(uint8_t /*index*/) { return false; }
       virtual bool read_data(UpsData &data) = 0;
       virtual DeviceInfo::DetectedProtocol get_protocol_type() const = 0;
       virtual std::string get_protocol_name() const = 0;

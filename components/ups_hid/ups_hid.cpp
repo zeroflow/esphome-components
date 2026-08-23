@@ -59,7 +59,33 @@ void UpsHidComponent::update() {
   // sonst waere ausgerechnet der stille Dauerausfall der einzige, der nicht zaehlt.
   cycles_since_read_++;
 
+  // Die Ausloeserpruefung der Erholung steht hier: vor jeder Verzweigung und vor jedem
+  // Ruecksprung. Frueher stand sie im Lese-Fehlerzweig, und genau der wird im Ausfall
+  // unerreichbar -- sobald Stufe 1 active_protocol_ verwirft, nimmt update() den
+  // Erkennungszweig und kehrt dort zurueck. Es waere fuer immer bei Stufe 1 geblieben,
+  // und die Stufen 2 bis 4 waeren unausloesbar gewesen, egal was die Tasks 5 bis 7
+  // bauen. Ein Ausfall ist ausserdem nicht an einen Zweig gebunden: der stille Fall
+  // steckt im Zweig "Transport getrennt" darunter, und gerade dort muessen die
+  // spaeteren Stufen greifen.
+  evaluate_recovery();
+
   if (!transport_ || !transport_->is_connected()) {
+    // Der gemerkte Protokollname gilt fuer das Geraet, das gerade weg ist. Nach einem
+    // Geraetetausch oder einer Neu-Enumeration -- genau das loest der Port-Zyklus der
+    // Stufe 3 aus -- kann danach etwas anderes am Bus haengen, und der Name wuerde das
+    // falsche Protokoll festnageln. Also leeren: dann sucht die Factory beim naechsten
+    // Mal wieder, statt blind das alte Protokoll zu unterstellen.
+    //
+    // Das Protokollobjekt selbst bleibt vorerst stehen. Es hier mitzuverwerfen wuerde
+    // jeden kurzen Verbindungswackler mit einer vollen, blockierenden
+    // Factory-Erkennung beantworten; verworfen wird es erst nach einem bestaetigten
+    // Ausfall, in maybe_start_protocol_redetect().
+    if (!last_good_protocol_name_.empty()) {
+      ESP_LOGD(TAG, "Verbindung verloren -- gemerktes Protokoll '%s' verworfen",
+               last_good_protocol_name_.c_str());
+      last_good_protocol_name_.clear();
+    }
+
     // Device not connected yet - normal during startup or after disconnection
     ESP_LOGD(TAG, "%s (%s)", log_messages::WAITING_FOR_DEVICE,
              transport_ ? transport_->get_connection_reason().c_str() : "no transport");
@@ -107,6 +133,15 @@ void UpsHidComponent::update() {
   // Normal data reading with active protocol
   if (read_ups_data()) {
     update_sensors();
+
+    // Erst jetzt gilt das Protokoll als bewaehrt. Frueher stand das in
+    // detect_protocol(): eine Erkennung beweist aber nur, dass ein einziger Report
+    // geantwortet hat -- dass dieses Protokoll die Daten dieses Geraets auch wirklich
+    // lesen kann, beweist erst ein vollstaendiger Lesezyklus. Nur ein so bestaetigter
+    // Name darf den Wiederanlauf steuern, sonst nagelt eine Zufallsantwort das falsche
+    // Protokoll fest.
+    last_good_protocol_name_ = active_protocol_->get_protocol_name();
+
     read_failures_ = 0;
     read_failure_since_ms_ = 0;
     cycles_since_read_ = 0;
@@ -127,9 +162,9 @@ void UpsHidComponent::update() {
     // Hier stand ein Protokoll-Reset nach sechs Fehlschlaegen, gefolgt von
     // consecutive_failures_ = 0. Der Reset lief ueber die Factory und damit ueber den
     // Generic-HID-Fallback, und das Nullsetzen machte die Anzeige im Dauerausfall
-    // unbrauchbar. Beides uebernimmt jetzt die Erholungsstufe 1 -- mit Sperrfrist,
-    // Versuchszaehler und gezielter Neuerkennung des zuletzt erfolgreichen Protokolls.
-    maybe_start_protocol_redetect();
+    // unbrauchbar. Beides uebernimmt jetzt die Erholung -- ausgeloest weiter oben in
+    // evaluate_recovery(), das auf jedem Zweig von update() erreicht wird und nicht
+    // nur auf diesem.
   }
 }
 
@@ -154,13 +189,33 @@ void UpsHidComponent::note_detect_failure() {
   }
 }
 
+void UpsHidComponent::evaluate_recovery() {
+  // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() erreicht -- das
+  // ist der ganze Zweck dieser Funktion, siehe die Begruendung an der Aufrufstelle.
+  //
+  // Billige gemeinsame Vorbedingung: gab es gerade eben noch einen erfolgreichen Read,
+  // ist nichts zu erholen. cycles_since_read_ ist unmittelbar vorher erhoeht worden,
+  // steht hier also auf 1, solange alles laeuft.
+  if (cycles_since_read_ <= 1) {
+    return;
+  }
+
+  // Die Stufen in aufsteigender Reihenfolge. Jede prueft ihren eigenen Ausloeser und
+  // ihre eigene Sperrfrist ueber recovery_stage_due(); dass eine Stufe anlaeuft, sperrt
+  // die hoeheren nicht -- das erledigt deren eigener, spaeterer Ausloeser.
+  //
+  // Hier haengen die Tasks 5 bis 7 ihre Stufen an:
+  //   Task 5 -> maybe_start_device_reopen()     (RecoveryStage::REOPEN_DEVICE)
+  //   Task 6 -> maybe_start_port_power_cycle()  (RecoveryStage::PORT_POWER_CYCLE)
+  //   Task 7 -> maybe_start_reboot()            (RecoveryStage::REBOOT)
+  maybe_start_protocol_redetect();
+}
+
 void UpsHidComponent::maybe_start_protocol_redetect() {
-  // Ohne einen gemerkten Protokollnamen gibt es nichts gezielt neu zu erkennen. Der
-  // Fall kann eigentlich nicht eintreten -- gelesen wird nur mit aktivem Protokoll, und
-  // das setzt eine erfolgreiche Erkennung voraus --, aber ein Reset ohne Namen wuerde
-  // update() in die Factory schicken und damit genau den Generic-HID-Fallback oeffnen,
-  // den diese Stufe ausschliessen soll.
-  if (last_good_protocol_name_.empty()) {
+  // Laeuft schon ein Durchlauf, ist hier nichts zu tun. Ohne diese Sperre wuerde die
+  // Pruefung -- die jetzt bei jedem Poll laeuft -- einen laufenden Durchlauf nach
+  // Ablauf der Sperrfrist mitten drin neu starten.
+  if (redetect_protocol_) {
     return;
   }
 
@@ -178,17 +233,50 @@ void UpsHidComponent::maybe_start_protocol_redetect() {
 
   // Ausloeser 2: der Transport meldet verbunden. Meldet er getrennt, ist Stufe 1
   // wirkungslos -- ein frisches Protokollobjekt haette niemanden, mit dem es redet.
+  // Fuer diesen Fall sind die hoeheren Stufen da.
   if (!transport_ || !transport_->is_connected()) {
     return;
   }
 
-  // Ausloeser 3: kein Control-Transfer in der Schwebe. Fuer Stufe 1 selbst waere das
-  // nicht zwingend, ein eingereihter EP0-Transfer sagt aber, dass der Bus haengt --
-  // dann ist ein neues Protokollobjekt die falsche Antwort, und der naechste Poll
-  // fragt ohnehin wieder.
+  // Ausloeser 3: kein Control-Transfer in der Schwebe. Ein eingereihter EP0-Transfer
+  // sagt, dass der Bus haengt -- dann ist ein neues Protokollobjekt die falsche
+  // Antwort. Die Pruefung wiederholt sich vor jeder einzelnen Scheibe, siehe
+  // redetect_protocol_slice(); hier faengt sie den Fall ab, bevor ein noch
+  // funktionsfaehiges Protokollobjekt verworfen wird.
   const int inflight = transport_->inflight_control();
   if (inflight != 0) {
     ESP_LOGD(TAG, "Erholung Stufe 1 verschoben: %d Control-Transfer(s) noch in der Schwebe", inflight);
+    return;
+  }
+
+  if (last_good_protocol_name_.empty()) {
+    // Kein gemerktes Protokoll. Der Name wird geleert, sobald der Transport die
+    // Verbindung verliert, denn danach kann etwas anderes am Bus haengen als vorher.
+    // Dann ist die gezielte Neuerkennung die falsche Antwort und die Factory die
+    // richtige -- nur sie findet heraus, was jetzt wirklich dranhaengt.
+    //
+    // Das alte Protokollobjekt wird genau hier verworfen, nach einem bestaetigten
+    // Ausfall, und nicht schon beim Verbindungsabriss selbst: sonst folgte auf jeden
+    // kurzen Wackler die volle, blockierende Factory-Erkennung.
+    if (active_protocol_) {
+      ESP_LOGW(TAG, "Erholung: kein bewaehrtes Protokoll gemerkt (Geraet neu enumeriert?) -- "
+                    "Protokollobjekt verworfen, die Factory erkennt neu");
+      active_protocol_.reset();
+    }
+    return;
+  }
+
+  // Kann das laufende Protokoll ueberhaupt scheibenweise erkannt werden? Wenn nicht,
+  // darf active_protocol_ nicht verworfen werden: aufbauen liesse es sich dann nur ueber
+  // den vollen detect(), und der blockiert den Loop-Task weit ueber das 5-s-Fenster des
+  // Task-Watchdogs hinaus. Die Stufe entfaellt in dem Fall ersatzlos -- ehrlich
+  // gemeldet statt heimlich blockierend -- und die Stufen 2 bis 4 uebernehmen.
+  if (active_protocol_ && active_protocol_->detect_slice_count() == 0) {
+    if (!redetect_unsupported_logged_) {
+      redetect_unsupported_logged_ = true;
+      ESP_LOGW(TAG, "Erholung Stufe 1 entfaellt: '%s' kennt kein Scheibenverfahren",
+               active_protocol_->get_protocol_name().c_str());
+    }
     return;
   }
 
@@ -206,6 +294,22 @@ void UpsHidComponent::maybe_start_protocol_redetect() {
 }
 
 bool UpsHidComponent::redetect_protocol_slice() {
+  // Vorbedingung vor jeder einzelnen Scheibe, nicht nur einmal je Ausfall: ein
+  // eingereihter EP0-Transfer heisst, dass der Bus haengt, und eine weitere Scheibe
+  // wuerde sich nur dahinter einreihen. Ein laufender Durchgang wird dann abgebrochen
+  // statt angehalten -- so greift die Sperrfrist, und die Stufe haengt nicht unbegrenzt
+  // in der Schwebe. Kommt der Transfer nie zurueck, ist ohnehin Stufe 3 die Antwort.
+  if (transport_ && transport_->inflight_control() != 0) {
+    ESP_LOGD(TAG, "Wiederanlauf: %d Control-Transfer(s) in der Schwebe, Durchgang abgebrochen",
+             transport_->inflight_control());
+    if (redetect_protocol_) {
+      redetect_protocol_.reset();
+      redetect_slice_ = 0;
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
+    }
+    return false;
+  }
+
   if (!redetect_protocol_) {
     // Anfang eines Durchgangs. Erst die Sperrfrist fragen: ohne sie liefe der
     // Wiederanlauf ohne Pause im Kreis und verdeckte die hoeheren Stufen.
@@ -219,18 +323,30 @@ bool UpsHidComponent::redetect_protocol_slice() {
       ESP_LOGE(TAG, "Wiederanlauf: Protokoll '%s' laesst sich nicht neu anlegen",
                last_good_protocol_name_.c_str());
       note_detect_failure();
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
       return false;
     }
 
     // create_by_name() sucht ueber Namensteile und faellt am Ende auf die
     // Fallback-Liste zurueck -- deren einziger Eintrag ist Generic HID. Der harte
-    // Namensvergleich schliesst das aus: was nicht exakt das zuletzt erfolgreiche
+    // Namensvergleich schliesst das aus: was nicht exakt das zuletzt bewaehrte
     // Protokoll ist, wird verworfen. Damit ist der Generic-HID-Fallback auf dem
     // Wiederanlaufpfad nicht erreichbar, egal wie sich die Registry noch entwickelt.
     if (candidate->get_protocol_name() != last_good_protocol_name_) {
       ESP_LOGE(TAG, "Wiederanlauf: Factory lieferte '%s' statt '%s' -- verworfen",
                candidate->get_protocol_name().c_str(), last_good_protocol_name_.c_str());
       note_detect_failure();
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
+      return false;
+    }
+
+    // Zweite Stelle derselben Pruefung wie in maybe_start_protocol_redetect(): dort
+    // wird das laufende Objekt gefragt, hier der frische Kandidat. Beide sind von
+    // derselben Klasse, aber active_protocol_ kann inzwischen leer sein.
+    if (candidate->detect_slice_count() == 0) {
+      ESP_LOGW(TAG, "Wiederanlauf: '%s' kennt kein Scheibenverfahren -- Stufe 1 entfaellt",
+               last_good_protocol_name_.c_str());
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
       return false;
     }
 
@@ -254,6 +370,7 @@ bool UpsHidComponent::redetect_protocol_slice() {
       redetect_protocol_.reset();
       redetect_slice_ = 0;
       note_detect_failure();
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
       return false;
     }
 
@@ -265,12 +382,16 @@ bool UpsHidComponent::redetect_protocol_slice() {
     }
     ESP_LOGI(TAG, "Wiederanlauf: '%s' in Scheibe %u wieder erkannt",
              last_good_protocol_name_.c_str(), static_cast<unsigned>(slice));
+    // Der Durchgang ist zu Ende. Erst jetzt laeuft die Sperrfrist an -- als Erkennung
+    // gelungen gilt der Wiederanlauf hier, als bewaehrt erst nach dem naechsten
+    // erfolgreichen Read, der recovery_reset() ruft.
+    recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
     return true;
   }
 
   if (redetect_slice_ >= slices) {
     // Durchgang ohne Treffer. Kandidat verwerfen; der naechste Durchgang startet erst
-    // nach der Sperrfrist der Stufe.
+    // nach der Sperrfrist der Stufe, gerechnet ab diesem Zeitpunkt.
     //
     // Ehrliche Erwartung: EatonProtocol haelt praktisch keinen Zustand -- ein
     // verdorbenes Protokollobjekt ist fuer die beobachteten Ausfaelle die
@@ -282,6 +403,7 @@ bool UpsHidComponent::redetect_protocol_slice() {
     redetect_protocol_.reset();
     redetect_slice_ = 0;
     note_detect_failure();
+    recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
   }
 
   return false;
@@ -317,6 +439,9 @@ void UpsHidComponent::recovery_stage_begin(RecoveryStage stage) {
   }
 
   RecoveryState &state = recovery_[idx];
+  // Der Zeitstempel wird hier gesetzt, damit eine Stufe, die nie ein Ende meldet --
+  // etwa weil sie in einem fremden Task haengt --, trotzdem gesperrt ist. Massgeblich
+  // fuer die Sperrfrist ist aber der Stempel aus recovery_stage_end(); siehe dort.
   state.last_attempt_ms = millis();
   state.attempts++;
   state.total_attempts++;
@@ -325,6 +450,26 @@ void UpsHidComponent::recovery_stage_begin(RecoveryStage stage) {
   ESP_LOGW(TAG, "Erholung Stufe %u laeuft an (Anlauf %u seit dem letzten Erfolg, %u insgesamt)",
            static_cast<unsigned>(idx), static_cast<unsigned>(state.attempts),
            static_cast<unsigned>(state.total_attempts));
+}
+
+void UpsHidComponent::recovery_stage_end(RecoveryStage stage) {
+  const uint8_t idx = static_cast<uint8_t>(stage);
+  if (idx == 0 || idx >= RECOVERY_STAGE_COUNT) {
+    return;
+  }
+
+  // Der Zeitstempel wird bewusst ein zweites Mal gesetzt. cooldown_ms ist als Pause
+  // *zwischen* zwei Durchlaeufen gemeint; wird nur beim Beginn gestempelt, gibt es sie
+  // bei einer mehrteiligen Stufe faktisch nicht. Stufe 1 rechnet das vor: ein
+  // Durchgang sind acht Scheiben zu je einem Poll, also 80 s, cooldown_ms sind 60 s --
+  // die Frist waere abgelaufen, bevor der Durchgang ueberhaupt zu Ende ist. Fuer eine
+  // einschrittige Stufe fallen Beginn und Ende zusammen, der zweite Stempel ist dann
+  // folgenlos.
+  recovery_[idx].last_attempt_ms = millis();
+
+  if (recovery_stage_ == stage) {
+    recovery_stage_ = RecoveryStage::NONE;
+  }
 }
 
 void UpsHidComponent::recovery_reset() {
@@ -340,6 +485,10 @@ void UpsHidComponent::recovery_reset() {
     recovery_[idx].attempts = 0;
     recovery_[idx].last_attempt_ms = 0;
   }
+
+  // Die Meldung "kennt kein Scheibenverfahren" darf beim naechsten Ausfall wieder
+  // erscheinen -- sie gilt fuer das dann aktive Protokoll, das ein anderes sein kann.
+  redetect_unsupported_logged_ = false;
 }
 
 void UpsHidComponent::dump_config() {
@@ -502,11 +651,6 @@ bool UpsHidComponent::detect_protocol() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     ups_data_.device.detected_protocol = active_protocol_->get_protocol_type();
   }
-
-  // Ab jetzt ist bekannt, was am Bus haengt. Ein spaeterer Wiederanlauf baut gezielt
-  // dieses Protokoll neu auf und laesst die Factory nicht noch einmal suchen -- sie
-  // wuerde am Ende den Generic-HID-Fallback anbieten.
-  last_good_protocol_name_ = active_protocol_->get_protocol_name();
 
   return true;
 }
