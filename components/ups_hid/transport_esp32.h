@@ -268,7 +268,17 @@ private:
 
     esp_err_t setup_usb_host();
     esp_err_t teardown_usb_host();
-    esp_err_t find_and_open_device();
+
+    // Den USB-Client anmelden. Hiess frueher find_and_open_device() und rief am Ende
+    // selbst open_enumerated_devices() -- das war eine Selbstverklemmung: initialize()
+    // haelt device_mutex_ ueber den ganzen Aufruf, und open_enumerated_devices() geht
+    // ueber handle_new_device(), das dieselbe nicht-rekursive Sperre erneut nimmt. Steht
+    // beim Start schon ein Geraet enumeriert bereit, blockiert der Loop-Task dort
+    // endgueltig -- mit Watchdog-Panik als Folge. Der Name sagt jetzt, was die Funktion
+    // tut; das Oeffnen ruft initialize() selbst, ausserhalb des Sperrabschnitts.
+    //
+    // Erwartet device_mutex_ als gehalten: sie schreibt device_.client_hdl.
+    esp_err_t register_usb_client();
     esp_err_t claim_interface();
     esp_err_t find_endpoints();
     

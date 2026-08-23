@@ -163,31 +163,56 @@ Esp32UsbTransport::~Esp32UsbTransport() {
 }
 
 esp_err_t Esp32UsbTransport::initialize() {
-    std::lock_guard<std::mutex> lock(device_mutex_);
-    
     if (initialized_.load()) {
         return ESP_OK;
     }
-    
+
     ESP_LOGI(ESP32_USB_TAG, "Initializing ESP32 USB transport");
-    
-    esp_err_t ret = setup_usb_host();
-    if (ret != ESP_OK) {
-        set_last_error("Failed to setup USB host: " + std::string(esp_err_to_name(ret)));
-        return ret;
+
+    // Der Sperrabschnitt umfasst nur noch das, was device_ wirklich anfasst: das
+    // Anmelden des Clients (schreibt device_.client_hdl) und, im Fehlerfall, den Abbau
+    // (release_and_close_device_locked() erwartet die Sperre). Frueher lag der
+    // lock_guard ueber der ganzen Funktion, und darunter lief ueber
+    // find_and_open_device() -> open_enumerated_devices() -> handle_new_device() ein
+    // zweites Nehmen derselben nicht-rekursiven Sperre. Steht beim Start bereits ein
+    // Geraet enumeriert bereit, ist das ein Aufhaenger auf dem Loop-Task und damit eine
+    // Watchdog-Panik -- in genau dem Zustand, gegen den diese Firmware gebaut wird.
+    //
+    // Bewusst kein rekursives Mutex: das haette die Frage verdeckt, welcher Abschnitt
+    // eigentlich geschuetzt gehoert. Die Antwort ist device_, und weder setup_usb_host()
+    // (Tasks anlegen) noch open_enumerated_devices() (nimmt die Sperre selbst) fassen es
+    // an. setup_usb_host() bleibt trotzdem drin: es startet die beiden USB-Tasks, und
+    // ein Ereignis von dort darf nicht in eine halb angemeldete Struktur laufen.
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+
+        esp_err_t ret = setup_usb_host();
+        if (ret != ESP_OK) {
+            set_last_error("Failed to setup USB host: " + std::string(esp_err_to_name(ret)));
+            return ret;
+        }
+
+        // Register USB client for device events - connection will be asynchronous
+        ret = register_usb_client();
+        if (ret != ESP_OK) {
+            teardown_usb_host();
+            return ret;
+        }
     }
-    
-    // Register USB client for device events - connection will be asynchronous  
-    ret = find_and_open_device();
-    if (ret != ESP_OK) {
-        teardown_usb_host();
-        return ret;
-    }
-    
+
+    // Vor dem Oeffnen gesetzt: is_connected() verlangt initialized_ && connected_, und
+    // connected_ setzt handle_new_device() gleich unten. Andersherum meldete der
+    // Transport nach einem sofort geglueckten Oeffnen kurzzeitig "nicht verbunden".
     initialized_ = true;
-    
+
+    // Ausserhalb des Sperrabschnitts, siehe oben. "Kein Geraet am Bus" ist beim Start
+    // kein Fehler, sondern der Normalfall -- das Geraet meldet sich dann ueber
+    // USB_HOST_CLIENT_EVENT_NEW_DEV. Der Grund steht im Klartext in
+    // get_connection_reason().
+    open_enumerated_devices();
+
     ESP_LOGI(ESP32_USB_TAG, "ESP32 USB transport initialized - waiting for USB device connection events");
-    
+
     return ESP_OK;
 }
 
@@ -786,7 +811,7 @@ esp_err_t Esp32UsbTransport::teardown_usb_host() {
     return ESP_OK;
 }
 
-esp_err_t Esp32UsbTransport::find_and_open_device() {
+esp_err_t Esp32UsbTransport::register_usb_client() {
     // Register USB client in asynchronous mode for event-driven device detection
     usb_host_client_config_t client_config = {
         .is_synchronous = false,  // Use asynchronous mode for USB_HOST_CLIENT_EVENT_NEW_DEV events
@@ -803,20 +828,16 @@ esp_err_t Esp32UsbTransport::find_and_open_device() {
         return ret;
     }
     
-    ESP_LOGI(ESP32_USB_TAG, "USB client registered (handle=0x%p), waiting for device connection events...", 
+    ESP_LOGI(ESP32_USB_TAG, "USB client registered (handle=0x%p), waiting for device connection events...",
              device_.client_hdl);
-    
-    // Force immediate device enumeration check in addition to event-driven detection
-    ESP_LOGI(ESP32_USB_TAG, "Performing immediate device enumeration check...");
-    vTaskDelay(pdMS_TO_TICKS(100)); // Small delay for USB stack to stabilize
-    
-    // Dieselben beiden Schritte, die die Erholungsstufe 2 spaeter noch einmal braucht.
-    // Die Rueckgabe wird hier bewusst nicht durchgereicht: "kein Geraet am Bus" ist beim
-    // Start kein Fehler, sondern der Normalfall -- das Geraet meldet sich dann ueber
-    // USB_HOST_CLIENT_EVENT_NEW_DEV. Der Grund steht im Klartext in
-    // get_connection_reason().
-    open_enumerated_devices();
-    
+
+    // Kurz warten, damit sich der USB-Stack setzt, bevor initialize() die schon
+    // enumerierten Geraete abfragt. Der Aufruf von open_enumerated_devices() stand
+    // frueher hier -- er ist nach oben gewandert, weil er device_mutex_ selbst nimmt und
+    // dieser Abschnitt sie gehalten haelt. Die Wartezeit bleibt, wo sie war: sie gehoert
+    // zur Anmeldung, nicht zum Oeffnen.
+    vTaskDelay(pdMS_TO_TICKS(100));
+
     return ESP_OK;
 }
 
