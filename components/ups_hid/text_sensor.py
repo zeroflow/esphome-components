@@ -31,6 +31,11 @@ TEXT_SENSOR_TYPES = [
     "ups_test_result",
     # Zustand der USB-Verbindung im Klartext, inkl. Grund bei Fehlschlag.
     "usb_state",
+    # Beweissicherung der Erholungsstufe 4: der Zustand unmittelbar vor dem letzten
+    # automatischen Neustart. Er kommt aus dem NVS und wird nach dem Boot wieder
+    # veroeffentlicht -- ein automatischer Neustart loescht sonst die einzige Spur des
+    # Ausfalls, den er beheben soll.
+    "last_recovery",
 ]
 
 

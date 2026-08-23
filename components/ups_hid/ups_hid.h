@@ -4,6 +4,7 @@
 #include "esphome/core/defines.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 
 // Forward declarations for optional sensor platforms
 #ifdef USE_SENSOR
@@ -69,8 +70,7 @@ namespace esphome
     // Der Zahlenwert ist zugleich der Index in UpsHidComponent::recovery_ und in
     // RECOVERY_POLICY -- die Reihenfolge darf deshalb nicht umsortiert werden.
     //
-    // Umgesetzt ist bisher nur Stufe 1. Die Stufen 2 bis 4 stehen hier schon, weil sie
-    // dieselbe Buchfuehrung benutzen werden; Herleitung und genaue Abfolge stehen in
+    // Alle vier Stufen sind umgesetzt; Herleitung und genaue Abfolge stehen in
     // docs/hid-robustheit.md, Abschnitt 5.
     enum class RecoveryStage : uint8_t {
       NONE = 0,               // kein Ausfall erkannt, keine Stufe laeuft
@@ -100,10 +100,14 @@ namespace esphome
     //
     // Stufe 1: 60 s Abstand, hoechstens zwei Anlaeufe. Damit ist die Ausloesebedingung
     //   der Stufe 2 aus docs/hid-robustheit.md ("Stufe 1 zweimal ohne Erfolg") bereits
-    //   vorhanden, wenn Task 5 sie braucht.
+    //   vorhanden.
     // Stufen 2 bis 4: aus docs/hid-robustheit.md, Abschnitt 5 uebernommen -- Stufe 3
     //   hoechstens ein Zyklus je 10 min, Stufe 4 hoechstens zwei Neustarts mit 10 min
-    //   Abstand. Sie sind noch nicht in Betrieb; die Tasks 6 und 7 bestaetigen sie.
+    //   Abstand.
+    //
+    // Fuer Stufe 4 ist dieser Eintrag allerdings nur die *innere* Schranke: er liegt im
+    // RAM und ueberlebt den Neustart nicht, den die Stufe ausloest. Die tragende
+    // Begrenzung ist RebootBudget im NVS; siehe dort.
     static constexpr RecoveryPolicy RECOVERY_POLICY[RECOVERY_STAGE_COUNT] = {
         {0, 0, 0},                     // NONE -- Platzhalter, nie benutzt
         {60000, 2, 600000},            // REDETECT_PROTOCOL
@@ -121,6 +125,32 @@ namespace esphome
       uint32_t total_attempts{0};   // ueber die gesamte Laufzeit; reine Historie, wird nie geloescht
     };
 
+    // ==================== Selbstbegrenzung der Stufe 4 ====================
+    //
+    // Der einzige Zustand dieser Komponente, der einen Neustart ueberlebt -- und er muss
+    // es, weil er genau die Neustarts begrenzt. Ein Zaehler im RAM waere wertlos: das
+    // Ereignis, das er begrenzen soll, loescht den RAM. Abgelegt wird er ueber
+    // ESPHomes Preferences (auf dem ESP32 NVS im Flash), also dieselbe Ablage, die auch
+    // `global` mit `restore_value: true` benutzt -- nur ohne den Umweg ueber die YAML,
+    // damit die Begrenzung nicht davon abhaengt, dass jemand sie dort verdrahtet.
+    //
+    // Zeitrechnung ueber Neustarts hinweg: millis() faengt nach jedem Boot bei 0 an, eine
+    // Wanduhr hat die Komponente nicht (sie kennt keine time-Quelle, und nach dem Boot
+    // steht die Zeit ohnehin erst nach dem ersten SNTP-Paket). Gerechnet wird deshalb in
+    // aufsummierter Laufzeit: die tatsaechlich verstrichene Zeit ist immer *groesser*,
+    // weil die Bootdauer selbst fehlt. Der Fehler geht damit ausschliesslich in die
+    // sichere Richtung -- die Bruecke wartet eher zu lange als zu kurz.
+    struct RebootBudget {
+      uint32_t magic;         // Erkennungsmarke; unbeschriebenes NVS darf kein Budget vortaeuschen
+      uint32_t consecutive;   // automatische Neustarts seit dem letzten erfolgreichen Read
+      uint32_t window_ms;     // aufsummierte Laufzeit frueherer Boots im laufenden 24-h-Fenster
+      uint32_t window_count;  // automatische Neustarts in diesem Fenster
+      uint32_t total;         // ueber die Lebensdauer des Geraets, wird nie zurueckgesetzt
+      uint32_t given_up;      // Budget erschoepft, ein faelliger Neustart wurde abgelehnt
+      char reason[128];       // Beweissicherung: Zustand unmittelbar vor dem letzten Neustart
+    };
+    static constexpr uint32_t REBOOT_BUDGET_MAGIC = 0x52425534;  // "RBU4"
+
     class UpsHidComponent : public PollingComponent
     {
     public:
@@ -135,7 +165,8 @@ namespace esphome
       // Configuration setters with validation
       void set_simulation_mode(bool simulation_mode) { simulation_mode_ = simulation_mode; }
 
-      // Schalter fuer Erholungsstufe 3 (Root-Port stromlos schalten). Standard ist aus,
+      // Schalter fuer die Erholungsstufen 3 (Root-Port stromlos schalten) und 4
+      // (selbstbegrenzter Geraeteneustart). Standard ist aus,
       // und das ist keine Vorsicht auf Verdacht: die Messungen M1 bis M3 aus
       // docs/hid-robustheit.md, Abschnitt 8, sind noch nicht gemacht. Ob DISCONNINT auf
       // dieser Hardware beim Loeschen von PRTPWR ueberhaupt feuert, belegt kein
@@ -143,7 +174,13 @@ namespace esphome
       // Zyklus hier durch, laeuft er ins Leere -- und ein Erholungszyklus, der ins Leere
       // laeuft, ist schlimmer als keiner, weil er das Neustart-Budget verbrennt.
       //
-      // Ist der Schalter aus, wird der Zyklus nie ausgeloest; die Zustandsmaschine ist
+      // Stufe 4 haengt am selben Schalter, und das ist keine Bequemlichkeit: ihr
+      // Hauptausloeser ist der Fehlausgang der Stufe 3, und ihr Mittel -- ein
+      // Geraeteneustart -- ist der eingriffsstaerkste der ganzen Leiter. Ein Geraet, auf
+      // dem der Port-Zyklus noch nicht gemessen ist, soll sich auch nicht von selbst neu
+      // starten.
+      //
+      // Ist der Schalter aus, werden weder Zyklus noch Neustart je ausgeloest; beides ist
       // gebaut, aber schlafend.
       void set_usb_recovery(bool usb_recovery) { usb_recovery_ = usb_recovery; }
       void set_usb_vendor_id(uint16_t vendor_id) { 
@@ -321,6 +358,30 @@ namespace esphome
       // Sperre statt einer Stufe. Zurueckgesetzt von recovery_reset() und von einem
       // geglueckten Anlauf der Stufe 2.
       bool reopen_blocked_inflight_{false};
+
+      // ---- Stufe 4: Zustand ----
+      //
+      // Die Flagge, die Stufe 3 aus ihrem Fehlausgang setzt. Sie ist der Grund, warum
+      // Stufe 3 nicht mehr selbst neu startet: ein Neustart, der an der Selbstbegrenzung
+      // vorbei ausgeloest wird, ist genau die Bootschleife, gegen die sie gebaut ist.
+      bool reboot_requested_{false};
+      // Warum Stufe 3 den Neustart verlangt. Zeigt auf ein String-Literal, wird also nie
+      // ungueltig; nullptr heisst "kein Auftrag".
+      const char *reboot_request_reason_{nullptr};
+
+      // Budget im NVS, siehe RebootBudget oben. Im RAM gehalten und nur dann geschrieben,
+      // wenn sich wirklich etwas geaendert hat -- NVS ist Flash.
+      RebootBudget reboot_budget_{};
+      ESPPreferenceObject reboot_budget_pref_;
+      // millis(), ab dem die Laufzeit dieses Boots auf das 24-h-Fenster zaehlt. Beim Boot
+      // 0, nach einem Fensterwechsel der Zeitpunkt des Wechsels.
+      uint32_t reboot_window_base_ms_{0};
+      // Zuletzt geloggter Ablehnungsgrund der Stufe 4. Ihre Ausloeser bleiben im
+      // Dauerausfall wahr, maybe_start_reboot() lehnt also bei jedem Poll erneut ab --
+      // ohne diesen Merker stuende dieselbe Zeile alle 10 s im Log. Verglichen wird der
+      // Zeiger, nicht der Text: alle Gruende sind String-Literale.
+      const char *reboot_blocked_logged_{nullptr};
+
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
@@ -431,6 +492,43 @@ namespace esphome
 
       // Holt das Ergebnis eines laufenden Zyklus ab. false heisst "laeuft noch".
       bool poll_port_power_cycle();
+
+      // Erholungsstufe 4: der letzte Ausweg, ein Geraeteneustart. Prueft die Ausloeser,
+      // die Selbstbegrenzung und die Sperre gegen den Verlust eines echten LB, sichert
+      // die Beweise und ruft dann App.safe_reboot(). Laeuft vollstaendig auf dem
+      // Loop-Task -- aus einem USB-Task heraus liefe der Abbau der Komponenten in genau
+      // den Tasks, die dabei abgebaut werden.
+      void maybe_start_reboot();
+
+      // Budget aus dem NVS holen. In setup(), vor allem anderen: ohne das Budget darf
+      // Stufe 4 nicht anlaufen, und ein nicht geladenes Budget saehe aus wie ein volles.
+      void load_reboot_budget();
+      // Budget zurueckschreiben. Schreibt nur bei echter Aenderung und laesst den
+      // Aufrufer entscheiden, ob sofort nach NVS durchgeschrieben wird (vor einem
+      // Neustart: ja -- danach gibt es keinen Aufrufer mehr, der es nachholen koennte).
+      void save_reboot_budget(bool sofort_schreiben);
+      // Aufsummierte Laufzeit im laufenden 24-h-Fenster; rollt das Fenster weiter, wenn
+      // es abgelaufen ist.
+      uint32_t reboot_window_elapsed_ms();
+      // Darf jetzt ein automatischer Neustart laufen? Bei false steht in *grund, warum
+      // nicht -- der Text geht ins Log und in die Entity.
+      bool reboot_budget_allows(const char **grund);
+
+      // Alterspruefung wie im NUT-Server (nut_server.cpp, ups_data_fresh()): sind die
+      // zuletzt gelesenen Daten jung genug, um eine Aussage ueber den *jetzigen* Zustand
+      // der USV zu tragen? Bewusst hier nachgebaut und nicht aus nut_server geholt:
+      // ups_hid darf nicht von einem Verbraucher abhaengen, der optional ist.
+      bool ups_data_fresh() const;
+
+      // Der vollstaendige Zustand als eine Zeile, fuer Log, NVS und Entity. Ein
+      // automatischer Neustart loescht sonst die einzige Spur des Ausfalls, den er
+      // beheben soll -- das Log ueberlebt ihn nicht, die HA-Historie schon.
+      void build_recovery_evidence(const char *ausloeser, char *out, size_t out_len) const;
+
+      // Veroeffentlicht die Entities der Stufe 4 (Beweissicherung, "aufgegeben",
+      // Neustartzaehler). Wie publish_usb_state() unbedingt und getrennt von
+      // update_sensors(): genau im Ausfall laeuft update_sensors() nie.
+      void publish_recovery_state();
 
       // Einen gescheiterten Erkennungsversuch verbuchen (Zaehler, Zeitstempel, ab der
       // Schwelle die Fehlermeldung nach aussen).

@@ -221,10 +221,13 @@ int Esp32UsbTransport::device_count() const {
         // ESP_ERR_INVALID_STATE -- das ist "unbekannt", nicht "null Geraete".
         return -1;
     }
-    // Einziger usb_host_*-Aufruf, der hier stehen darf: usb_host_lib_info() ist
-    // aus jedem Task erlaubt und nimmt keine blockierende Sperre. Alles andere
-    // gehoert auf usb_lib_task bzw. usb_client_task, weil es den Loop-Task
-    // ueber den 5-s-Watchdog hinaus anhalten koennte.
+    // Einziger usb_host_*-Aufruf, der hier stehen darf. Sperrfrei ist er nicht:
+    // usb_host_lib_info() geht ueber usbh_devs_num() und nimmt dort mux_lock mit
+    // portMAX_DELAY (usbh.c:796). Vertretbar ist er trotzdem, und zwar aus einem
+    // anderen Grund -- jeder Halter dieser Sperre macht darunter nur kurze
+    // Listenoperationen ohne Wartepunkt, die Sperre wird also in Mikrosekunden
+    // wieder frei. Alles andere gehoert auf usb_lib_task bzw. usb_client_task,
+    // weil es den Loop-Task ueber den 5-s-Watchdog hinaus anhalten koennte.
     usb_host_lib_info_t info{};
     esp_err_t ret = usb_host_lib_info(&info);
     if (ret != ESP_OK) {

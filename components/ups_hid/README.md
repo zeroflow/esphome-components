@@ -104,16 +104,23 @@ ups_hid:
   update_interval: 30s           # Polling interval (5s-60s)
   protocol: auto                 # Protocol: auto, apc, cyberpower, generic
   simulation_mode: false         # Testing without UPS hardware
-  usb_recovery: false            # Stufe 3 der Erholung: Root-Port stromlos schalten
+  usb_recovery: false            # Stufen 3 und 4 der Erholung (Port-Zyklus, Neustart)
 ```
 
-#### `usb_recovery` — Root-Port stromlos schalten (Standard: `false`)
+#### `usb_recovery` — Port-Zyklus und automatischer Neustart (Standard: `false`)
 
-Schaltet die dritte und tiefste Stufe der Erholungsleiter frei. Sie schaltet den
-USB-Root-Port ab und wieder ein — die Software-Entsprechung des Umsteckens und der
-**einzige oeffentliche Weg**, einen dauerhaft eingereihten EP0-Transfer wieder
-loszuwerden: `usb_host_endpoint_halt()`, `_flush()` und `_clear()` lehnen
-Endpunktadresse 0 ausdruecklich ab (`usbh.c:197-207`).
+Schaltet die beiden tiefsten Stufen der Erholungsleiter frei.
+
+**Stufe 3** schaltet den USB-Root-Port ab und wieder ein — die Software-Entsprechung des
+Umsteckens und der **einzige oeffentliche Weg**, einen dauerhaft eingereihten
+EP0-Transfer wieder loszuwerden: `usb_host_endpoint_halt()`, `_flush()` und `_clear()`
+lehnen Endpunktadresse 0 ausdruecklich ab (`usbh.c:197-207`).
+
+**Stufe 4** ist der letzte Ausweg: ein `App.safe_reboot()` des ESP32. Sie laeuft an, wenn
+Stufe 3 den Bus nicht zurueckgebracht hat, wenn Stufe 3 im Transport festsitzt und nicht
+mehr beauftragbar ist, oder nach 30 min ohne einen erfolgreichen Lesezyklus. Sie haengt am
+selben Schalter, und das ist keine Bequemlichkeit: ihr Hauptausloeser ist der Fehlausgang
+der Stufe 3, und ihr Mittel ist der eingriffsstaerkste der ganzen Leiter.
 
 Die Stufen 1 (Protokoll neu erkennen) und 2 (Geraet schliessen und neu oeffnen) laufen
 unabhaengig von diesem Schalter und sind immer aktiv.
@@ -136,17 +143,68 @@ Faellt der Zyklus auf der eigenen Hardware durch, laeuft er ins Leere — und ei
 Erholungszyklus, der ins Leere laeuft, ist schlimmer als keiner: sein Fehlausgang ist ein
 Neustart. **Erst messen, dann einschalten.**
 
-Beobachtbar ist die Stufe ueber den Sensor `usb_recovery_cycles` (Zahl der gefahrenen
-Zyklen ueber die Laufzeit) und ueber das Feld `rec=<Stufe>/<Stufe 1>/<Stufe 2>/<Stufe 3>`
-im Textsensor `usb_state`.
+#### Die Selbstbegrenzung der Stufe 4
+
+Ein automatischer Neustart loescht den RAM — und damit jede Buchfuehrung, die ihn
+begrenzen soll. Die Sperrfristen und `max_attempts` der Stufen ueberleben ihn nicht.
+Ohne eine Begrenzung, die ihn ueberlebt, waere ein fortbestehender Ausfall eine
+**Bootschleife mit rund drei Minuten Periode**.
+
+Stufe 4 fuehrt ihr Budget deshalb im NVS (ueber ESPHomes Preferences, dieselbe Ablage wie
+`globals` mit `restore_value: true`):
+
+| Grenze | Wert | Zurueckgesetzt von |
+|---|---|---|
+| Neustarts je Ausfall | 2 | einem erfolgreichen Lesezyklus |
+| Abstand zwischen zwei Neustarts | 10 min | — |
+| Neustarts je 24 h | 3 | dem Ablauf des Fensters |
+
+Zwei sind das Minimum, kein Kompromiss: der dokumentierte Vorfall wurde erst vom
+**zweiten** Neustart behoben. Drei in Folge sind eine Bootschleife.
+
+Gerechnet wird in aufsummierter Laufzeit statt in Wanduhrzeit — die Komponente hat keine
+Zeitquelle, und nach einem Neustart faengt `millis()` bei 0 an. Die tatsaechlich
+verstrichene Zeit ist damit immer **groesser** als die gemessene (die Bootdauer fehlt),
+der Fehler geht also ausschliesslich in die sichere Richtung.
+
+**Zwei Sperren stehen vor dem Neustart:**
+
+- **Ein echtes `LB` darf nicht verlorengehen.** Meldet die USV gerade Low Battery, laeuft
+  auf dem angeschlossenen Rechner wahrscheinlich schon ein Shutdown; ein Neustart der
+  Bruecke nimmt ihm den NUT-Server weg, und `upsmon` faehrt auf einen Verbindungsverlust
+  hin gerade *nicht* herunter. Massgeblich ist dabei die **Alterspruefung**, nicht der
+  blosse Statuswert: nach einem Abriss stehen die letzten guten Werte weiter in
+  `ups_data_`, und daraus ein `LB` zu lesen hiesse, auf einem Zustand zu sperren, den es
+  womoeglich seit Stunden nicht mehr gibt.
+- **Das Budget.** Ist es erschoepft, geht die Komponente in den Zustand „aufgegeben" und
+  versucht nichts mehr. Ab dort hilft nur ein Eingriff von Hand.
+
+**Beweissicherung.** Vor dem Neustart geht der vollstaendige Zustand dreifach hinaus: ins
+Log (am ausfuehrlichsten, ueberlebt den Neustart nicht), ins NVS (ueberlebt ihn sicher und
+wird nach dem Boot wieder veroeffentlicht) und in die Entities, deren Historie in Home
+Assistant ihn behaelt. Der Ausfall vom 2026-08-23 war nur aus einem Boot-Log zu
+rekonstruieren, das nach dem Neustart weg war — genau das soll nicht wieder passieren.
+
+#### Beobachtbarkeit der Erholung
+
+| Entity | Typ | Was sie sagt |
+|---|---|---|
+| `usb_state` | `text_sensor` | Grund des USB-Zustands im Klartext, dazu `conn= proto= rd= det= cyc= rec=<Stufe>/<1>/<2>/<3>/<Neustarts>`. Ein `!` heisst „ein Control-Transfer haengt dauerhaft", ein `?` heisst „Stufe 4 hat aufgegeben" |
+| `last_recovery` | `text_sensor` | Der Zustand unmittelbar vor dem letzten automatischen Neustart. Kommt aus dem NVS und ueberlebt ihn |
+| `usb_recovery_given_up` | `binary_sensor` | Stufe 4 wollte neu starten und durfte nicht — die Leiter ist zu Ende. Der richtige Ort fuer eine Benachrichtigung |
+| `usb_recovery_cycles` | `sensor` | Wie oft Stufe 3 den Root-Port stromlos geschaltet hat |
+| `usb_recovery_reboots` | `sensor` | Wie oft sich die Bruecke selbst neu gestartet hat. Der einzige Zaehler der Komponente aus dem NVS — ein Zaehler im RAM koennte genau dieses Ereignis nicht zaehlen |
+| `seconds_since_last_read` | `sensor` | Alter des letzten erfolgreichen Lesezyklus. Die Zeitachse, auf der sich alles andere auf ein Ereignis beziehen laesst |
+| `usb_devices` | `sensor` | Fuehrt der Host-Stack das Geraet noch? (Messung M8) |
+| `free_heap_internal` | `sensor` | Stufen von rund 300 B je versuchtem Report belegen haengende Transfers (Messung M6) |
 
 ### Platform Types
 
-**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors
+**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors + `seconds_since_last_read`, `usb_devices`, `free_heap_internal`, `usb_recovery_cycles`, `usb_recovery_reboots` (Diagnose)
 
-**Binary Sensor Platform**: `online`, `on_battery`, `low_battery`, `charging`, `fault`, `overload`
+**Binary Sensor Platform**: `online`, `on_battery`, `low_battery`, `charging`, `fault`, `overload` + `usb_recovery_given_up` (Diagnose)
 
-**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version`
+**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version` + `usb_state`, `last_recovery` (Diagnose)
 
 **Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`)
 

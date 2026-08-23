@@ -97,6 +97,34 @@ namespace recovery {
     // freigeben, statt mit ihm zu haengen.
     static constexpr uint32_t PORT_POWER_TOTAL_LIMIT_MS = 30000;
 
+    // ==== Stufe 4: selbstbegrenzter Geraeteneustart ====
+
+    // Zeitbasierter Ausloeser der Stufe 4: 30 min ohne einen erfolgreichen Lesezyklus
+    // (docs/hid-robustheit.md, Abschnitt 5, "Stufe 4").
+    //
+    // Gerechnet wird in Wanduhrzeit und nicht in Poll-Intervallen. Die Stufen 1 bis 3
+    // zaehlen Intervalle, weil ihre Fristen ohnehin an das Pollen gebunden sind; hier
+    // waere das falsch: die Frist begruendet einen *Neustart*, und 180 Intervalle sind
+    // je nach update_interval alles zwischen 15 min und drei Stunden. Die Zyklenzahl
+    // steht trotzdem als zweite Bedingung daneben -- sie deckt den Fall ab, dass seit
+    // dem Booten ueberhaupt noch nie gelesen wurde, in dem ein "Alter" nicht existiert.
+    static constexpr uint32_t STAGE4_TRIGGER_MS = 1800000;
+    static constexpr uint32_t STAGE4_TRIGGER_INTERVALS = 4;
+
+    // Selbstbegrenzung der automatischen Neustarts. Ohne sie ist die ganze Leiter nicht
+    // einschaltbar: die Sperrfristen der Stufen und ihre max_attempts liegen im RAM, und
+    // genau das Ereignis, das sie begrenzen sollen, loescht den RAM. Bleibt der Ausfall
+    // bestehen, ergaebe das eine Bootschleife mit rund drei Minuten Periode.
+    //
+    // Die Zahlen stammen aus docs/hid-robustheit.md, Abschnitt 5, "Stufe 4", und beide
+    // Richtungen sind belegt: der Vorfall vom 2026-08-23 wurde erst vom *zweiten*
+    // Neustart behoben -- einer genuegt also nicht --, und drei in Folge sind eine
+    // Bootschleife.
+    static constexpr uint32_t REBOOT_MAX_CONSECUTIVE = 2;   // je Ausfall, bis zum naechsten Erfolg
+    static constexpr uint32_t REBOOT_MIN_SPACING_MS = 600000;   // 10 min Abstand
+    static constexpr uint32_t REBOOT_MAX_PER_WINDOW = 3;    // im gleitenden Fenster
+    static constexpr uint32_t REBOOT_WINDOW_MS = 86400000;  // 24 h
+
     // Letzter Rueckfall der Stufenaufsicht: so lange darf eine Stufe hoechstens laufen,
     // bevor sie unabhaengig von jedem stufenspezifischen Grund abgebrochen wird.
     //
@@ -290,6 +318,10 @@ namespace sensor_type {
     // Zyklus ist der einzige Eingriff der Leiter, der den Bus wirklich abschaltet, und
     // wie oft das Geraet zu diesem Mittel greifen musste, gehoert nach aussen sichtbar.
     static constexpr const char* USB_RECOVERY_CYCLES = "usb_recovery_cycles";
+    // Zaehler der automatischen Neustarts (Erholungsstufe 4). Er liegt als einziger
+    // Zaehler dieser Komponente im NVS und nicht im RAM: ein Zaehler, der genau das
+    // Ereignis zaehlen soll, das den RAM loescht, waere im RAM wertlos.
+    static constexpr const char* USB_RECOVERY_REBOOTS = "usb_recovery_reboots";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================
@@ -303,6 +335,11 @@ namespace binary_sensor_type {
     static constexpr const char* CHARGING = "charging";
     static constexpr const char* DISCHARGING = "discharging";
     static constexpr const char* BYPASS_ACTIVE = "bypass_active";
+    // Erholungsstufe 4 hat einen faelligen Neustart abgelehnt, weil ihr Budget
+    // erschoepft ist. Anders als alle anderen binary_sensor-Typen stammt der Wert nicht
+    // aus ups_data_, sondern aus der Erholungsbuchfuehrung -- update_sensors() laesst
+    // ihn deshalb ausdruecklich aus.
+    static constexpr const char* USB_RECOVERY_GIVEN_UP = "usb_recovery_given_up";
 }
 
 // ==================== Text Sensor Type Identifiers ====================
@@ -322,6 +359,11 @@ namespace text_sensor_type {
     static constexpr const char* BATTERY_TYPE = "battery_type";
     static constexpr const char* UPS_FIRMWARE_AUX = "ups_firmware_aux";
     static constexpr const char* USB_STATE = "usb_state";
+    // Beweissicherung der Erholungsstufe 4: der Zustand, den die Bruecke unmittelbar vor
+    // ihrem letzten automatischen Neustart hatte. Steht im NVS und wird nach dem Boot
+    // wieder veroeffentlicht -- ein automatischer Neustart loescht sonst die einzige
+    // Spur des Ausfalls, den er beheben soll.
+    static constexpr const char* LAST_RECOVERY = "last_recovery";
 }
 
 // ==================== USB Connection Reasons ====================

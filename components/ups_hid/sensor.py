@@ -147,8 +147,11 @@ SENSOR_TYPES = {
     # aus dem Laufzeitzustand -- auch dann, wenn gar nichts mehr gelesen werden kann.
     # Sie sind die Messinstrumente aus docs/hid-robustheit.md, Abschnitt 7.
     #
-    # Alter des letzten erfolgreichen Lesezyklus: Saegezahn im Normalbetrieb,
-    # gerade Rampe im Ausfall. Ueberlebt als HA-Historie jeden Neustart.
+    # Alter des letzten erfolgreichen Lesezyklus. Kein Saegezahn: der Wert wird am
+    # Anfang von update() und damit *vor* dem Lesen veroeffentlicht, im Normalbetrieb
+    # steht er also als nahezu konstante Linie knapp unter update_interval und erreicht
+    # nie 0. Im Ausfall wird daraus eine gerade Rampe -- und die ueberlebt als
+    # HA-Historie jeden Neustart.
     "seconds_since_last_read": {
         "unit": UNIT_SECOND,
         "state_class": STATE_CLASS_MEASUREMENT,
@@ -175,6 +178,14 @@ SENSOR_TYPES = {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
     },
+    # Erholungsstufe 4 (docs/hid-robustheit.md, Abschnitt 5, "Stufe 4"): wie oft hat sich
+    # die Bruecke selbst neu gestartet? Der Zaehler liegt im NVS und nicht im RAM -- er
+    # zaehlt genau das Ereignis, das den RAM loescht. total_increasing, weil er ueber die
+    # Lebensdauer des Geraets nie zurueckgesetzt wird.
+    "usb_recovery_reboots": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
+        "accuracy_decimals": 0,
+    },
 }
 
 
@@ -193,7 +204,16 @@ def _apply_type_defaults(config):
     if CONF_DEVICE_CLASS not in config and "device_class" in type_defaults:
         config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
     if CONF_STATE_CLASS not in config and "state_class" in type_defaults:
-        config[CONF_STATE_CLASS] = type_defaults["state_class"]
+        # Ueber den Validator der sensor-Komponente und nicht als roher String. Diese
+        # Funktion laeuft *nach* dem Schema, der Wert kommt also an keinem Validator mehr
+        # vorbei -- die Codegenerierung ruft dann set_state_class("measurement") mit einem
+        # const char* statt mit sensor::StateClass, und das uebersetzt nicht. Aufgefallen
+        # ist es erst, als die Diagnose-Entities zum ersten Mal in einer YAML standen:
+        # solange kein Typ mit state_class-Vorgabe instanziiert wurde, war der Fehler
+        # latent. unit und device_class sind davon nicht betroffen, die sind Strings.
+        config[CONF_STATE_CLASS] = sensor.validate_state_class(
+            type_defaults["state_class"]
+        )
     if CONF_ACCURACY_DECIMALS not in config:
         config[CONF_ACCURACY_DECIMALS] = type_defaults.get("accuracy_decimals", 1)
 

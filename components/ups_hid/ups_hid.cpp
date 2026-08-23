@@ -30,7 +30,14 @@ namespace ups_hid {
 
 void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETTING_UP);
-  
+
+  // Vor allem anderen, und ausdruecklich vor dem mark_failed() darunter: das Budget der
+  // Stufe 4 ist der einzige Zustand, der einen Neustart ueberlebt, und ein nicht
+  // geladenes Budget saehe aus wie ein volles. Kommt die Komponente hier gar nicht
+  // hoch, ist das Budget zwar folgenlos -- aber die Beweissicherung des letzten
+  // Neustarts soll trotzdem nach aussen gehen, und genau dann ist sie am wichtigsten.
+  load_reboot_budget();
+
   if (!initialize_transport()) {
     ESP_LOGE(TAG, log_messages::TRANSPORT_INIT_FAILED);
     mark_failed();
@@ -53,6 +60,7 @@ void UpsHidComponent::update() {
   // Information, wenn unten sofort abgebrochen wird.
   publish_usb_state();
   publish_diagnostics();
+  publish_recovery_state();
 
   // Erst nach dem Veroeffentlichen erhoehen: so zeigt die Entity im Normalbetrieb
   // stabil 0 und aendert sich nicht bei jedem Poll. Die Erhoehung steht bewusst vor
@@ -331,6 +339,18 @@ void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *gr
       }
       break;
 
+    case RecoveryStage::REBOOT:
+      // Kein stufeneigener Zustand zum Abraeumen: Stufe 4 haelt nichts, was zwischen zwei
+      // Polls stehenbleiben koennte. Ihr Budget liegt im NVS und gehoert ausdruecklich
+      // *nicht* hierher -- es beschreibt die Vorgeschichte und nicht den abgebrochenen
+      // Durchlauf; ein Abbruch, der das Budget zuruecksetzt, waere die Bootschleife.
+      //
+      // Der case steht trotzdem, und er ist erreichbar: zwischen recovery_stage_begin()
+      // und App.safe_reboot() liegen Beweissicherung und NVS-Schreibvorgang. Kaeme der
+      // Neustart dort nicht zustande, faenge der Zeitdeckel in supervise_recovery_stage()
+      // die Stufe hier ab, statt recovery_stage_ fuer immer auf 4 stehenzulassen.
+      break;
+
     default:
       break;
   }
@@ -368,6 +388,12 @@ void UpsHidComponent::supervise_recovery_stage() {
     abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte");
     return;
   }
+
+  // Stufe 4 braucht keinen eigenen Zweig: sie haelt keinen Zustand, der zwischen zwei
+  // Polls stehenbleiben kann, und zwischen ihrem recovery_stage_begin() und dem
+  // App.safe_reboot() liegt nur die Beweissicherung. Bleibt sie dort wider Erwarten
+  // stehen, faengt sie der Zeitdeckel darunter ab -- das ist genau der Fall, fuer den
+  // er da ist.
 
   // Der Deckel darueber, unabhaengig von jedem Grund, an den jemand gedacht hat. Er muss
   // den laengsten regulaeren Durchlauf ueberdauern -- Stufe 1 sind acht Scheiben zu je
@@ -409,18 +435,34 @@ bool UpsHidComponent::evaluate_recovery() {
   // gerade neu enumeriert wird, gibt es hier nichts zu entscheiden und erst recht nichts
   // zu lesen.
   if (recovery_stage_ == RecoveryStage::PORT_POWER_CYCLE) {
-    return !poll_port_power_cycle();
+    if (!poll_port_power_cycle()) {
+      return true;  // laeuft noch
+    }
+
+    // Meldet Stufe 3 REBOOT_REQUIRED, hat sie nur eine Flagge gesetzt -- ausgeloest wird
+    // der Neustart ausschliesslich in Stufe 4, sonst ginge er an der Selbstbegrenzung
+    // vorbei. Er wird hier sofort versucht und nicht erst im naechsten Poll: der Bus ist
+    // an dieser Stelle nachweislich tot, und read_ups_data() haette dort protocol_timeout
+    // (konfiguriert 15 s) je Report gegen ein Watchdogfenster von 5 s. Das waere ein
+    // Panik-Neustart -- also ausgerechnet der eine Neustart, der jedes Budget umgeht.
+    //
+    // Auch wenn Stufe 4 ablehnt (Budget erschoepft, LB gesperrt), liest dieser Poll aus
+    // demselben Grund nicht mehr.
+    if (reboot_requested_) {
+      maybe_start_reboot();
+      return true;
+    }
+    return false;
   }
 
   // Die Stufen in aufsteigender Reihenfolge. Jede prueft ihren eigenen Ausloeser und
   // ihre eigene Sperrfrist ueber recovery_stage_due(); dass eine Stufe anlaeuft, sperrt
   // die hoeheren nicht -- das erledigt deren eigener, spaeterer Ausloeser.
   //
-  // Hier haengt Task 7 seine Stufe an:
-  //   Task 7 -> maybe_start_reboot()            (RecoveryStage::REBOOT)
   maybe_start_protocol_redetect();
   maybe_start_device_reopen();
   maybe_start_port_power_cycle();
+  maybe_start_reboot();
 
   // Hat Stufe 2 oder 3 gerade angesetzt, liest dieser Poll nicht mehr.
   return recovery_stage_ == RecoveryStage::REOPEN_DEVICE ||
@@ -707,10 +749,14 @@ bool UpsHidComponent::poll_port_power_cycle() {
       // hub.c:435) und nicht usb_host_uninstall() (strikt schlechter, drei zusaetzliche
       // abort()-Stellen: hub.c:666, hub.c:618, hcd_dwc.c:1437-1441).
       //
-      // App.safe_reboot() und nicht esp_restart(): nur das faehrt die Shutdown-Hooks und
-      // schliesst API-, OTA- und Socket-Verbindungen geordnet. Der Aufruf steht hier und
-      // damit auf dem Loop-Task -- aus einem USB-Task heraus liefe der Abbau der
-      // Komponenten in genau den Tasks, die dabei abgebaut werden.
+      // Der Neustart wird hier *nicht* ausgeloest, sondern bei Stufe 4 beantragt. Der
+      // Unterschied ist nicht kosmetisch: Sperrfrist und max_attempts dieser Stufe liegen
+      // im RAM und ueberleben den Neustart nicht. Ein direkter
+      // safe_reboot() an dieser Stelle waere im Dauerausfall eine Bootschleife mit rund
+      // drei Minuten Periode -- ~150 s bis Stufe 3, Zyklus, kein Geraet, Neustart.
+      // Stufe 4 haelt ihr Budget im NVS und ist damit der einzige Ort, an dem ein
+      // automatischer Neustart entstehen darf; dort steht auch die Begruendung fuer
+      // App.safe_reboot() statt esp_restart() und fuer den Loop-Task als Aufrufort.
       //
       // Eine Falschmeldung nach aussen entsteht dabei nicht. Die 150 s des ersten
       // Ausloesers sind dabei nicht das Argument -- die anderen drei koennen frueher
@@ -718,16 +764,11 @@ bool UpsHidComponent::poll_port_power_cycle() {
       // fruehestens nach 90 s ohne erfolgreichen Read anlaeuft: an dieser Stelle gibt es
       // also in jedem Fall seit Minuten keine frischen Statusdaten mehr, die ein echtes
       // LB tragen koennten -- der NUT-Server meldet ueber die Alterspruefung ehrlich
-      // DATA-STALE.
-      //
-      // ACHTUNG Task 7: die Selbstbegrenzung des automatischen Neustarts gehoert dorthin
-      // (hoechstens zwei Neustarts mit 10 min Abstand, hoechstens drei je 24 h, gezaehlt
-      // in einem global mit restore_value: true, plus die Sperre gegen den Verlust eines
-      // echten LB). Bis dahin begrenzt nur die Sperrfrist dieser Stufe -- und die
-      // ueberlebt den Neustart nicht.
-      ESP_LOGE(TAG, "Erholung Stufe 3 ohne Rueckkehr des Geraets -- Neustart");
+      // DATA-STALE. Stufe 4 prueft das ihrerseits noch einmal ausdruecklich.
+      ESP_LOGE(TAG, "Erholung Stufe 3 ohne Rueckkehr des Geraets -- Neustart beantragt");
+      reboot_requested_ = true;
+      reboot_request_reason_ = "Stufe 3 ohne Rueckkehr des Geraets";
       recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
-      App.safe_reboot();
       return true;
 
     default:
@@ -740,6 +781,371 @@ bool UpsHidComponent::poll_port_power_cycle() {
 
   recovery_stage_end(RecoveryStage::PORT_POWER_CYCLE);
   return true;
+}
+
+// ==================== Erholungsstufe 4: Geraeteneustart ====================
+//
+// Der letzte Ausweg der Leiter, und der einzige, der auch dann noch wirkt, wenn kein
+// USB-Task mehr laeuft -- er stellt die Tasks naemlich selbst wieder her. Genau deshalb
+// ist er auch der gefaehrlichste: er loescht den RAM, und damit jede Buchfuehrung, die
+// ihn begrenzen soll. Ohne die Selbstbegrenzung darunter ist die ganze Leiter nicht
+// einschaltbar.
+
+uint32_t UpsHidComponent::reboot_window_elapsed_ms() {
+  // Laufzeit dieses Boots, die auf das laufende 24-h-Fenster zaehlt.
+  const uint32_t seit_basis = millis() - reboot_window_base_ms_;
+
+  // In zwei Schritten geprueft, damit die Summe nicht ueberlaufen kann: seit_basis ist
+  // nach oben unbegrenzt (millis() laeuft bis zum Umlauf nach 49 Tagen), window_ms ist
+  // durch dieselbe Pruefung auf hoechstens 24 h begrenzt.
+  const bool abgelaufen = seit_basis >= recovery::REBOOT_WINDOW_MS ||
+                          (seit_basis + reboot_budget_.window_ms) >= recovery::REBOOT_WINDOW_MS;
+  if (!abgelaufen) {
+    return reboot_budget_.window_ms + seit_basis;
+  }
+
+  if (reboot_budget_.window_count != 0 || reboot_budget_.window_ms != 0 || reboot_budget_.given_up != 0) {
+    ESP_LOGI(TAG, "Erholung Stufe 4: das 24-h-Fenster ist abgelaufen, das Neustart-Budget "
+                  "faengt von vorn an (%u Neustarts im abgelaufenen Fenster)",
+             static_cast<unsigned>(reboot_budget_.window_count));
+    reboot_budget_.window_ms = 0;
+    reboot_budget_.window_count = 0;
+    // Eine Ablehnung, die nur am abgelaufenen Fenster hing, gilt nicht mehr. Steht die
+    // Serie je Ausfall noch, setzt die naechste Ablehnung das Kennzeichen sofort wieder.
+    reboot_budget_.given_up = 0;
+    save_reboot_budget(false);
+  }
+  reboot_window_base_ms_ = millis();
+  return 0;
+}
+
+bool UpsHidComponent::reboot_budget_allows(const char **grund) {
+  // Zuerst das Fenster fortschreiben: alles Weitere liest daraus.
+  reboot_window_elapsed_ms();
+
+  // Grenze 1: hoechstens zwei Neustarts je Ausfall. Der Vorfall vom 2026-08-23 wurde erst
+  // vom *zweiten* Neustart behoben -- einer genuegt also nicht --, und drei in Folge sind
+  // eine Bootschleife. Geloescht wird der Zaehler ausschliesslich von einem erfolgreichen
+  // Lesezyklus (recovery_reset()), also von dem Ereignis, das den Ausfall wirklich
+  // beendet, und nicht von einem blossen Zeitablauf.
+  if (reboot_budget_.consecutive >= recovery::REBOOT_MAX_CONSECUTIVE) {
+    *grund = "das Budget von zwei automatischen Neustarts je Ausfall ist verbraucht";
+    return false;
+  }
+
+  // Grenze 2: hoechstens drei je 24 h. Sie faengt den Fall ab, dass zwischen zwei
+  // Neustarts jeweils ein einzelner Lesezyklus glueckt und Grenze 1 damit immer wieder
+  // zurueckgesetzt wird -- eine langsame Bootschleife ist auch eine.
+  if (reboot_budget_.window_count >= recovery::REBOOT_MAX_PER_WINDOW) {
+    *grund = "drei automatische Neustarts in den letzten 24 h";
+    return false;
+  }
+
+  // Grenze 3: 10 min Abstand. Gemessen wird die Laufzeit dieses Boots. Das ist zulaessig,
+  // weil ein automatischer Neustart genau damit endet, dass das Geraet wieder hochkommt:
+  // millis() ist der Abstand seit dem letzten Neustart, abzueglich der Bootdauer. Der
+  // Fehler geht damit ausschliesslich in die sichere Richtung -- die Bruecke wartet eher
+  // zu lange als zu kurz.
+  //
+  // Die Frist gilt nur nach einem *automatischen* Neustart, erkennbar an consecutive > 0.
+  // Sonst haette die Leiter nach jedem gewollten Neustart und nach jedem Stromausfall die
+  // ersten 10 Minuten ihre letzte Stufe nicht.
+  if (reboot_budget_.consecutive > 0 && millis() < recovery::REBOOT_MIN_SPACING_MS) {
+    *grund = "der letzte automatische Neustart liegt keine 10 min zurueck";
+    return false;
+  }
+
+  return true;
+}
+
+bool UpsHidComponent::ups_data_fresh() const {
+  // Dieselbe Regel wie im NUT-Server (nut_server.cpp, ups_data_fresh()): drei verpasste
+  // Zyklen sind ein Ausfall, kein Aussetzer, Untergrenze 30 s. Bewusst hier nachgebaut
+  // und nicht von dort geholt -- ups_hid darf nicht von einem Verbraucher abhaengen, der
+  // optional ist.
+  //
+  // Ein Unterschied ist Absicht: die Verbindungspruefung des NUT-Servers fehlt hier. Was
+  // Stufe 4 wissen will, ist ausschliesslich, ob die zuletzt gelesenen Werte noch etwas
+  // ueber den *jetzigen* Zustand der USV aussagen. Das beantwortet das Alter, und nur das.
+  const uint32_t max_age_ms = std::max(get_update_interval() * 3, static_cast<uint32_t>(30000));
+  return millis_since_last_read() <= max_age_ms;
+}
+
+void UpsHidComponent::build_recovery_evidence(const char *ausloeser, char *out, size_t out_len) const {
+  const uint32_t age_ms = millis_since_last_read();
+  char age[16];
+  if (age_ms == UINT32_MAX) {
+    snprintf(age, sizeof(age), "nie");
+  } else {
+    snprintf(age, sizeof(age), "%us", static_cast<unsigned>(age_ms / 1000));
+  }
+
+#ifdef USE_ESP32
+  const unsigned heap = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#else
+  const unsigned heap = 0;
+#endif
+
+  snprintf(out, out_len,
+           "ausl=%s | cyc=%u rd=%u det=%u conn=%d proto=%d dev=%d age=%s heap=%u lb=%d frisch=%d",
+           ausloeser,
+           static_cast<unsigned>(cycles_since_read_),
+           static_cast<unsigned>(read_failures_),
+           static_cast<unsigned>(detect_failures_),
+           (transport_ && transport_->is_connected()) ? 1 : 0,
+           active_protocol_ ? 1 : 0,
+           transport_ ? transport_->device_count() : -1,
+           age, heap,
+           is_low_battery() ? 1 : 0,
+           ups_data_fresh() ? 1 : 0);
+}
+
+void UpsHidComponent::maybe_start_reboot() {
+  // Derselbe Schalter wie Stufe 3, und das ist keine Bequemlichkeit: der Hauptausloeser
+  // dieser Stufe ist der Fehlausgang der Stufe 3. Ein Geraet, auf dem der Port-Zyklus
+  // noch nicht gemessen ist (M1 bis M3), soll sich auch nicht von selbst neu starten.
+  if (!usb_recovery_) {
+    return;
+  }
+
+  // Eine andere Stufe laeuft. Einen Neustart mitten in einen laufenden Port-Zyklus oder
+  // ein laufendes Neu-Oeffnen zu setzen, hiesse die billigere Massnahme abzuschneiden,
+  // bevor man weiss, ob sie gewirkt haette.
+  if (recovery_stage_ != RecoveryStage::NONE) {
+    return;
+  }
+
+  // Ausloeser 1: Stufe 3 ist gefahren und hat den Bus nicht zurueckgebracht. Sie loest den
+  // Neustart nicht mehr selbst aus, sondern beantragt ihn hier -- siehe die Begruendung
+  // in poll_port_power_cycle().
+  const bool by_stage3 = reboot_requested_;
+
+  // Ausloeser 2: 30 min ohne einen erfolgreichen Lesezyklus. In Wanduhrzeit gerechnet,
+  // weil die Frist einen Neustart begruendet; die Zyklenzahl steht daneben, weil ein
+  // "Alter" nicht existiert, solange seit dem Booten noch nie gelesen wurde -- dann zaehlt
+  // die Laufzeit selbst.
+  const uint32_t age_ms = millis_since_last_read();
+  const uint32_t ohne_read_ms = (age_ms == UINT32_MAX) ? millis() : age_ms;
+  const bool by_age = cycles_since_read_ >= recovery::STAGE4_TRIGGER_INTERVALS &&
+                      ohne_read_ms >= recovery::STAGE4_TRIGGER_MS;
+
+  // Ausloeser 3: Stufe 3 sitzt im Transport fest. Ist der usb_lib_task wirklich tot,
+  // bleibt port_power_result() fuer immer PENDING (transport_esp32.cpp,
+  // abandon_port_power_cycle()), und der Transport lehnt ab jetzt jeden weiteren Auftrag
+  // ab -- Stufe 3 ist bis zum Neustart nicht mehr beauftragbar. Das ist bewusst so
+  // gebaut: ein Auftrag darf nicht an dem Task vorbei quittiert werden, der ihn faehrt.
+  // Der Ausweg ist deshalb diese Stufe und nicht eine weitere Frist in Stufe 3 -- die
+  // stiesse einen Port-Zyklus an, den kein Task mehr faehrt.
+  //
+  // Dass recovery_stage_ dabei NONE ist, hat die Pruefung oben bereits sichergestellt:
+  // die Notbremse in poll_port_power_cycle() hat die Buchfuehrung laengst freigegeben,
+  // waehrend der Transport den Auftrag weiter haelt. Genau diese Kombination ist der
+  // Zustand "festgefahren" und von aussen eindeutig erkennbar.
+  const bool by_stuck = transport_ && transport_->port_power_result() == PortPowerResult::PENDING;
+
+  // Ausloeser 4: Stufe 3 hat ihre Anlaeufe verbraucht und ist von sich aus in den Backoff
+  // getreten.
+  const uint8_t stage3 = static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE);
+  const bool by_stage3_done = recovery_[stage3].attempts >= RECOVERY_POLICY[stage3].max_attempts;
+
+  if (!by_stage3 && !by_age && !by_stuck && !by_stage3_done) {
+    return;
+  }
+
+  const char *ausloeser =
+      by_stage3 ? (reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg")
+                : (by_stuck ? "Stufe 3 sitzt im Transport fest"
+                            : (by_stage3_done ? "Stufe 3 ohne Erfolg" : "30 min ohne Lesezyklus"));
+
+  // ---- Sperre 1: ein echtes LB darf nicht verlorengehen ----
+  //
+  // Traegt die USV gerade LB, laeuft auf dem angeschlossenen Rechner wahrscheinlich schon
+  // ein Shutdown. Ein Neustart der Bruecke nimmt ihm dabei fuer rund 20 s den NUT-Server
+  // weg, und upsmon faehrt auf einen Verbindungsverlust hin gerade *nicht* herunter --
+  // der Neustart koennte ein gueltiges LB also verschlucken.
+  //
+  // Massgeblich ist die Alterspruefung, nicht der blosse Statuswert: ups_data_ haelt nach
+  // einem Abriss die letzten guten Werte weiter, und ein LB daraus zu lesen hiesse, auf
+  // einem Zustand zu sperren, den es womoeglich seit Stunden nicht mehr gibt.
+  //
+  // Bei den heutigen Ausloeseschwellen ist der frische Zweig praktisch unerreichbar --
+  // Stufe 4 laeuft fruehestens an, wenn seit Minuten nichts mehr gelesen wurde, und dann
+  // sind die Daten per Definition veraltet. Das ist kein Argument gegen die Pruefung,
+  // sondern ihr Ergebnis: sind die Daten veraltet, meldet der NUT-Server ueber dieselbe
+  // Alterspruefung ohnehin DATA-STALE und traegt gar kein LB mehr nach aussen -- es kann
+  // also keines verlorengehen. Die Pruefung wird in dem Augenblick tragend, in dem jemand
+  // eine Ausloeseschwelle senkt.
+  if (ups_data_fresh() && is_low_battery()) {
+    const char *grund = "die USV meldet gerade LB, auf dem angeschlossenen Rechner laeuft "
+                        "wahrscheinlich ein Shutdown";
+    if (reboot_blocked_logged_ != grund) {
+      reboot_blocked_logged_ = grund;
+      ESP_LOGE(TAG, "Erholung Stufe 4 gesperrt (%s): %s", ausloeser, grund);
+    }
+    return;
+  }
+
+  // ---- Sperre 2: die Selbstbegrenzung ----
+  const char *grund = nullptr;
+  if (!reboot_budget_allows(&grund)) {
+    // "Aufgegeben": die Leiter ist zu Ende, und niemand wird mehr etwas versuchen. Das
+    // gehoert als eigener Zustand nach aussen -- ohne ihn ist von aussen nicht zu
+    // unterscheiden, ob die Erholung noch arbeitet oder laengst aufgegeben hat.
+    if (reboot_budget_.given_up == 0) {
+      reboot_budget_.given_up = 1;
+      save_reboot_budget(false);
+    }
+    if (reboot_blocked_logged_ != grund) {
+      reboot_blocked_logged_ = grund;
+      ESP_LOGE(TAG, "Erholung Stufe 4 aufgegeben (%s): %s -- ab hier hilft nur noch ein "
+                    "Eingriff von Hand (Neustart-Knopf oder Umstecken)",
+               ausloeser, grund);
+      publish_recovery_state();
+    }
+    return;
+  }
+
+  // ---- Ab hier wird wirklich neu gestartet ----
+  recovery_stage_begin(RecoveryStage::REBOOT);
+
+  // Die bis hierher aufgelaufene Laufzeit des Fensters *vor* den Zaehlern lesen. Der
+  // Aufruf rollt das Fenster gegebenenfalls weiter und setzt window_count dabei auf 0 --
+  // umgekehrte Reihenfolge, und ein Fenster, das genau zwischen den beiden Zeilen
+  // ablaeuft, verschluckte den gerade gebuchten Neustart.
+  const uint32_t fenster_ms = reboot_window_elapsed_ms();
+  reboot_budget_.consecutive++;
+  reboot_budget_.window_count++;
+  reboot_budget_.total++;
+  reboot_budget_.given_up = 0;
+  // Nach dem Neustart faengt millis() bei 0 an; das Fenster rechnet dann von diesem
+  // Stand aus weiter.
+  reboot_budget_.window_ms = fenster_ms;
+  build_recovery_evidence(ausloeser, reboot_budget_.reason, sizeof(reboot_budget_.reason));
+
+  // ---- Beweissicherung ----
+  //
+  // Ein automatischer Neustart loescht die einzige Spur des Ausfalls, den er beheben soll.
+  // Der Zustand geht deshalb dreifach hinaus: ins Log (ueberlebt den Neustart nicht, ist
+  // aber am ausfuehrlichsten), ins NVS (ueberlebt ihn sicher und wird nach dem Boot wieder
+  // veroeffentlicht) und in die Entities (deren Historie in Home Assistant ihn behaelt).
+  ESP_LOGE(TAG, "Erholung Stufe 4: automatischer Neustart. %s", reboot_budget_.reason);
+  ESP_LOGE(TAG, "  Budget danach: %u/%u je Ausfall, %u/%u je 24 h, %u insgesamt",
+           static_cast<unsigned>(reboot_budget_.consecutive),
+           static_cast<unsigned>(recovery::REBOOT_MAX_CONSECUTIVE),
+           static_cast<unsigned>(reboot_budget_.window_count),
+           static_cast<unsigned>(recovery::REBOOT_MAX_PER_WINDOW),
+           static_cast<unsigned>(reboot_budget_.total));
+  ESP_LOGE(TAG, "  Anlaeufe je Stufe seit dem letzten Erfolg: 1=%u 2=%u 3=%u (insgesamt %u/%u/%u)",
+           static_cast<unsigned>(recovery_[1].attempts), static_cast<unsigned>(recovery_[2].attempts),
+           static_cast<unsigned>(recovery_[3].attempts),
+           static_cast<unsigned>(recovery_[1].total_attempts),
+           static_cast<unsigned>(recovery_[2].total_attempts),
+           static_cast<unsigned>(recovery_[3].total_attempts));
+  ESP_LOGE(TAG, "  USB-Zustand: %s, haengender Transfer: %s, Protokoll zuletzt: %s",
+           transport_ ? transport_->get_connection_reason().c_str() : "kein Transport",
+           reopen_blocked_inflight_ ? "ja" : "nein",
+           last_good_protocol_name_.empty() ? "keins" : last_good_protocol_name_.c_str());
+
+  // Das Budget zuerst und sofort ins NVS: danach gibt es keinen Aufrufer mehr, der es
+  // nachholen koennte, und ein Budget, das der Neustart mitnimmt, begrenzt nichts.
+  save_reboot_budget(true);
+
+  // Danach die Entities. Sie gehen ueber die API hinaus, solange safe_reboot() die
+  // Verbindungen geordnet abbaut; sicher ist aber nur der Weg ueber das NVS, und der
+  // laeuft nach dem Boot ueber publish_recovery_state() erneut.
+  publish_usb_state();
+  publish_diagnostics();
+  publish_recovery_state();
+
+  // App.safe_reboot() und nicht esp_restart(): nur das faehrt die Shutdown-Hooks und
+  // schliesst API-, OTA- und Socket-Verbindungen geordnet. Kehrt nicht zurueck.
+  App.safe_reboot();
+}
+
+void UpsHidComponent::load_reboot_budget() {
+  reboot_budget_pref_ = global_preferences->make_preference<RebootBudget>(fnv1_hash("ups_hid_reboot_budget"));
+
+  RebootBudget gelesen{};
+  if (!reboot_budget_pref_.load(&gelesen) || gelesen.magic != REBOOT_BUDGET_MAGIC) {
+    // Kein oder kein brauchbarer Eintrag. Die Erkennungsmarke ist noetig, weil ein
+    // unbeschriebener oder aus einer aelteren Fassung stammender Block sonst als volles
+    // Budget durchginge -- und ein falsch volles Budget ist genau die Bootschleife.
+    reboot_budget_ = RebootBudget{};
+    reboot_budget_.magic = REBOOT_BUDGET_MAGIC;
+    ESP_LOGD(TAG, "Erholung Stufe 4: kein abgelegtes Neustart-Budget, es faengt bei null an");
+    return;
+  }
+
+  // Fremde Daten werden nie ungeprueft als String benutzt.
+  gelesen.reason[sizeof(gelesen.reason) - 1] = '\0';
+  reboot_budget_ = gelesen;
+  reboot_window_base_ms_ = 0;
+
+  if (reboot_budget_.consecutive > 0) {
+    // Die eine Zeile, wegen der es das NVS-Feld gibt: sie sagt dem naechsten Leser, dass
+    // dieser Start kein gewollter war, und warum.
+    ESP_LOGW(TAG, "Dieser Start folgt auf einen automatischen Neustart der Erholungsstufe 4 "
+                  "(%u je Ausfall, %u je 24 h, %u insgesamt). Zustand davor: %s",
+             static_cast<unsigned>(reboot_budget_.consecutive),
+             static_cast<unsigned>(reboot_budget_.window_count),
+             static_cast<unsigned>(reboot_budget_.total), reboot_budget_.reason);
+  }
+
+  // Ist das Budget schon beim Booten erschoepft, sagt die Entity das ab sofort und nicht
+  // erst, wenn der naechste Ausloeser greift. Ein erfolgreicher Lesezyklus nimmt es ueber
+  // recovery_reset() zurueck.
+  const bool erschoepft = reboot_budget_.consecutive >= recovery::REBOOT_MAX_CONSECUTIVE ||
+                          reboot_budget_.window_count >= recovery::REBOOT_MAX_PER_WINDOW;
+  if (erschoepft && reboot_budget_.given_up == 0) {
+    reboot_budget_.given_up = 1;
+  }
+}
+
+void UpsHidComponent::save_reboot_budget(bool sofort_schreiben) {
+  reboot_budget_.magic = REBOOT_BUDGET_MAGIC;
+  if (!reboot_budget_pref_.save(&reboot_budget_)) {
+    ESP_LOGE(TAG, "Erholung Stufe 4: das Neustart-Budget liess sich nicht ablegen -- die "
+                  "Selbstbegrenzung ueberlebt den naechsten Neustart dann nicht");
+    return;
+  }
+  if (!sofort_schreiben) {
+    return;
+  }
+  // ESPHome sammelt Preferences im RAM und schreibt sie im Minutentakt oder beim
+  // Herunterfahren (components/preferences/syncer.h). Vor einem Neustart wird darauf
+  // nicht vertraut: genau dieses Budget begrenzt den Neustart, und ein Budget, das der
+  // Neustart mitnimmt, begrenzt gar nichts.
+  if (!global_preferences->sync()) {
+    ESP_LOGE(TAG, "Erholung Stufe 4: das Neustart-Budget liess sich nicht ins NVS schreiben");
+  }
+}
+
+void UpsHidComponent::publish_recovery_state() {
+#ifdef USE_TEXT_SENSOR
+  auto it = text_sensors_.find(text_sensor_type::LAST_RECOVERY);
+  if (it != text_sensors_.end() && it->second != nullptr && reboot_budget_.reason[0] != '\0') {
+    char zeile[sizeof(reboot_budget_.reason) + 64];
+    snprintf(zeile, sizeof(zeile), "#%u (%u je Ausfall, %u je 24 h) | %s",
+             static_cast<unsigned>(reboot_budget_.total),
+             static_cast<unsigned>(reboot_budget_.consecutive),
+             static_cast<unsigned>(reboot_budget_.window_count), reboot_budget_.reason);
+    const std::string state(zeile);
+    // Nur bei Aenderung senden -- der Text bewegt sich zwischen zwei Neustarts nicht.
+    if (!it->second->has_state() || it->second->state != state) {
+      it->second->publish_state(state);
+    }
+  }
+#endif
+
+#ifdef USE_BINARY_SENSOR
+  auto bit = binary_sensors_.find(binary_sensor_type::USB_RECOVERY_GIVEN_UP);
+  if (bit != binary_sensors_.end() && bit->second != nullptr) {
+    const bool aufgegeben = reboot_budget_.given_up != 0;
+    if (!bit->second->has_state() || bit->second->state != aufgegeben) {
+      bit->second->publish_state(aufgegeben);
+    }
+  }
+#endif
 }
 
 void UpsHidComponent::maybe_start_protocol_redetect() {
@@ -1026,6 +1432,26 @@ void UpsHidComponent::recovery_reset() {
   // der Merker stehen, uebersprunge Stufe 3 beim naechsten, ganz anderen Ausfall die
   // billigere Stufe 2 ohne Grund.
   reopen_blocked_inflight_ = false;
+
+  // Stufe 4: der erfolgreiche Lesezyklus ist das Ereignis, das den Ausfall wirklich
+  // beendet -- und damit das einzige, das die Serie automatischer Neustarts loeschen
+  // darf. Ein blosser Zeitablauf darf es nicht: genau der wuerde aus zwei erlaubten
+  // Neustarts unbegrenzt viele machen.
+  reboot_requested_ = false;
+  reboot_request_reason_ = nullptr;
+  reboot_blocked_logged_ = nullptr;
+  // window_count bleibt ausdruecklich stehen. Es ist die Grenze *ueber* Ausfaelle hinweg
+  // und faengt genau den Fall ab, dass zwischen zwei Neustarts jeweils ein einzelner
+  // Lesezyklus glueckt -- eine langsame Bootschleife ist auch eine.
+  if (reboot_budget_.consecutive != 0 || reboot_budget_.given_up != 0) {
+    reboot_budget_.consecutive = 0;
+    reboot_budget_.given_up = 0;
+    // Ohne sofortiges Durchschreiben: NVS ist Flash, und recovery_reset() laeuft nach
+    // jedem erfolgreichen Lesezyklus. Der Minutentakt des Preferences-Syncers genuegt
+    // hier -- geht diese Aenderung bei einem Stromausfall verloren, ist das Budget beim
+    // naechsten Start zu klein und nicht zu gross.
+    save_reboot_budget(false);
+  }
 }
 
 void UpsHidComponent::dump_config() {
@@ -1034,7 +1460,20 @@ void UpsHidComponent::dump_config() {
   // Sichtbar machen, ob die Rettungsmassnahme ueberhaupt scharf ist. Sie ist der einzige
   // Eingriff der Leiter, der den Bus wirklich abschaltet, und sie steht bis zu den
   // Messungen M1 bis M3 standardmaessig still.
-  ESP_LOGCONFIG(TAG, "  USB Recovery (Stufe 3): %s", usb_recovery_ ? status::YES : status::NO);
+  ESP_LOGCONFIG(TAG, "  USB Recovery (Stufen 3 und 4): %s", usb_recovery_ ? status::YES : status::NO);
+  // Das Neustart-Budget der Stufe 4 gehoert in die Startausgabe: es ist der einzige
+  // Zustand, der einen Neustart ueberlebt, und der einzige Grund, aus dem die Leiter
+  // nach einem Ausfall gar nichts mehr tut.
+  ESP_LOGCONFIG(TAG, "  Neustart-Budget (Stufe 4): %u/%u je Ausfall, %u/%u je 24 h, %u insgesamt%s",
+                static_cast<unsigned>(reboot_budget_.consecutive),
+                static_cast<unsigned>(recovery::REBOOT_MAX_CONSECUTIVE),
+                static_cast<unsigned>(reboot_budget_.window_count),
+                static_cast<unsigned>(recovery::REBOOT_MAX_PER_WINDOW),
+                static_cast<unsigned>(reboot_budget_.total),
+                reboot_budget_.given_up != 0 ? " -- AUFGEGEBEN" : "");
+  if (reboot_budget_.reason[0] != '\0') {
+    ESP_LOGCONFIG(TAG, "  Zustand vor dem letzten automatischen Neustart: %s", reboot_budget_.reason);
+  }
   
   if (transport_ && transport_->is_connected()) {
     ESP_LOGCONFIG(TAG, "  USB Vendor ID: 0x%04X", transport_->get_vendor_id());
@@ -1262,17 +1701,24 @@ void UpsHidComponent::publish_usb_state() {
   // maschinell lesbarer Form; der bestehende Text davor bleibt unveraendert, er ist
   // die Information, die im letzten Ausfall gefehlt hat.
   //
-  // conn meldet bewusst den Transportzustand und nicht das Mitglied connected_:
-  // das wird nirgends auf true gesetzt (nur in cleanup() auf false) und stuende
-  // dauerhaft auf 0. is_connected() des Transports ist die Bedingung, an der
-  // update() oben tatsaechlich abbiegt -- und nur die beantwortet M5.
+  // conn meldet bewusst den Transportzustand und nicht das Mitglied connected_.
+  // connected_ wird genau einmal beschrieben, unmittelbar nach transport_->initialize()
+  // (initialize_transport()) -- und das kehrt zurueck, *bevor* der Bus enumeriert ist
+  // (transport_esp32.cpp, Esp32UsbTransport::initialize()); true wird der Zustand im
+  // Transport erst spaeter aus dem Client-Task heraus. connected_ ist damit kein
+  // ungesetztes Feld, sondern ein veralteter Altwert aus der Sekunde vor der
+  // Enumeration, und er wird danach nie wieder nachgefuehrt. is_connected() des
+  // Transports ist die Bedingung, an der update() oben tatsaechlich abbiegt -- und nur
+  // die beantwortet M5.
   // rd und det sind die beiden getrennten Fehlerzaehler: rd zaehlt gescheiterte
   // Lesezyklen, det gescheiterte Protokollerkennungen. Getrennt, weil beide Arten
   // gegensaetzliche Folgen haben und ein gemeinsamer Zaehler im Ausfall zwischen
   // 0 und 6 pendelte. cyc ist die Zahl der Polls seit dem letzten erfolgreichen
   // Read -- die Groesse, die im Dauerausfall monoton waechst, egal wo es klemmt.
-  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 / Stufe 2 / Stufe 3",
-  // beide ueber die gesamte Laufzeit. Die beiden hinteren Werte werden nie
+  // rec meldet "laufende Erholungsstufe / Anlaeufe der Stufe 1 / Stufe 2 / Stufe 3 /
+  // automatische Neustarts der Stufe 4", die hinteren vier ueber die gesamte Laufzeit.
+  // Der fuenfte Wert kommt als einziger aus dem NVS und nicht aus dem RAM -- er zaehlt
+  // genau das Ereignis, das den RAM loescht. Die beiden hinteren Werte werden nie
   // zurueckgesetzt und beantworten damit die Frage, ob sich das Geraet schon einmal von
   // selbst gefangen hat -- und auf welcher Stufe. Ein angehaengtes "!" heisst: Stufe 2
   // ist an ihrer Vorbedingung gescheitert, ein Control-Transfer haengt dauerhaft. Das
@@ -1280,11 +1726,14 @@ void UpsHidComponent::publish_usb_state() {
   // gehoert nach aussen sichtbar -- im letzten Ausfall hat genau diese Unterscheidung
   // gefehlt.
   //
+  // Ein angehaengtes "?" heisst: Stufe 4 hat aufgegeben, das Neustart-Budget ist
+  // erschoepft und die Leiter versucht nichts mehr.
+  //
   // Zur Puffergroesse: der laengste Suffix ist
-  // " | conn=1 proto=1 rd=4294967295 det=4294967295 cyc=4294967295 rec=4/4294967295/4294967295/4294967295!"
-  // = 101 Zeichen plus Null.
-  char suffix[128];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u/%u%s",
+  // " | conn=1 proto=1 rd=4294967295 det=4294967295 cyc=4294967295 rec=4/4294967295/4294967295/4294967295/4294967295!?"
+  // = 114 Zeichen plus Null.
+  char suffix[160];
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u/%u/%u%s%s",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
            static_cast<unsigned>(read_failures_),
@@ -1294,7 +1743,9 @@ void UpsHidComponent::publish_usb_state() {
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE)].total_attempts),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE)].total_attempts),
-           reopen_blocked_inflight_ ? "!" : "");
+           static_cast<unsigned>(reboot_budget_.total),
+           reopen_blocked_inflight_ ? "!" : "",
+           reboot_budget_.given_up != 0 ? "?" : "");
   const std::string state = reason + suffix;
 
   // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu
@@ -1315,9 +1766,12 @@ void UpsHidComponent::publish_diagnostics() {
     it->second->publish_state(value);
   };
 
-  // Alter des letzten erfolgreichen Lesezyklus. Normalbetrieb: Saegezahn zwischen 0
-  // und update_interval. Ausfall: eine gerade Rampe, an der sich der Zeitpunkt des
-  // Abrisses noch Tage spaeter aus der Historie ablesen laesst.
+  // Alter des letzten erfolgreichen Lesezyklus. Kein Saegezahn: publish_diagnostics()
+  // laeuft als erstes in update() und damit *vor* dem Lesen, der veroeffentlichte Wert
+  // ist also immer der von unmittelbar vor dem naechsten Read. Im Normalbetrieb ist das
+  // eine nahezu konstante Linie knapp unter update_interval, die nie 0 erreicht. Was den
+  // Wert brauchbar macht, ist der Ausfall: dann wird daraus eine gerade Rampe, an der
+  // sich der Zeitpunkt des Abrisses noch Tage spaeter aus der Historie ablesen laesst.
   //
   // UINT32_MAX heisst "noch nie gelesen". Daraus 4294967 s zu machen waere ein
   // Messwert, den es nie gab; NAN laesst die Entity stattdessen unbekannt bleiben.
@@ -1346,6 +1800,11 @@ void UpsHidComponent::publish_diagnostics() {
   publish(sensor_type::USB_RECOVERY_CYCLES,
           static_cast<float>(recovery_[static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE)]
                                  .total_attempts));
+
+  // Stufe 4: wie oft hat sich die Bruecke selbst neu gestartet? Der Wert kommt als
+  // einziger Zaehler dieser Komponente aus dem NVS -- ein Zaehler im RAM koennte genau
+  // das Ereignis nicht zaehlen, das er beschreibt.
+  publish(sensor_type::USB_RECOVERY_REBOOTS, static_cast<float>(reboot_budget_.total));
 #endif  // USE_SENSOR
 }
 
@@ -1449,6 +1908,12 @@ void UpsHidComponent::update_sensors() {
       state = ups_data_.battery.is_low();
     } else if (type == binary_sensor_type::CHARGING) {
       state = ups_data_.battery.status == battery_status::CHARGING;
+    } else if (type == binary_sensor_type::USB_RECOVERY_GIVEN_UP) {
+      // Auslassen, nicht durchfallen lassen. Dieser Zweig veroeffentlicht sonst den
+      // Vorgabewert false -- und zwar bei jedem erfolgreichen Lesezyklus. Der Zustand
+      // "aufgegeben" stammt nicht aus ups_data_, sondern aus der Erholungsbuchfuehrung
+      // und wird ausschliesslich von publish_recovery_state() gefuehrt.
+      continue;
     }
 
     sensor->publish_state(state);

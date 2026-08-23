@@ -37,6 +37,14 @@ BINARY_SENSOR_TYPES = {
     "charging": {
         "device_class": DEVICE_CLASS_BATTERY,
     },
+    # Erholungsstufe 4 hat einen faelligen Neustart abgelehnt, weil ihr Budget erschoepft
+    # ist (hoechstens zwei je Ausfall, hoechstens drei je 24 h). Ab hier versucht die
+    # Erholungsleiter nichts mehr, und das ist ein anderer Zustand als "sie arbeitet
+    # noch" -- ohne diese Entity sind die beiden von aussen nicht zu unterscheiden.
+    # Als einziger Typ hier stammt der Wert nicht aus den USV-Daten.
+    "usb_recovery_given_up": {
+        "device_class": DEVICE_CLASS_PROBLEM,
+    },
 }
 
 
