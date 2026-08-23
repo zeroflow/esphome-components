@@ -340,6 +340,29 @@ namespace esphome
       // ausschliesslich in den Erststart, nie in einen laufenden Ausfall.
       bool initial_detect_done_{false};
 
+      // Zustand der Ersterkennung. Der Kandidat ueberlebt den Ruecksprung aus update():
+      // ohne das finge jede Ersterkennung wieder bei der ersten Report-ID an, und unter
+      // dem Zeitbudget kaemen die spaeteren nie an die Reihe -- ein Geraet, das auf
+      // Report 0x06 schweigt, aber auf 0x0e antwortet, waere nicht mehr erkennbar.
+      // detect_candidate_index_ zeigt in die Kandidatenliste der Factory (Vendor-
+      // Protokolle vor der Fallback-Liste); ein Kandidat, der seine Moeglichkeiten
+      // ausgeschoepft hat, wird verworfen und der naechste geholt.
+      std::unique_ptr<UpsProtocolBase> detect_candidate_;
+      size_t detect_candidate_index_{0};
+
+      // ---- Zeitbudget des Loop-Tasks (siehe loop_budget_begin() oben) ----
+      // Der Task, der das Budget armiert hat, als FreeRTOS-Handle. nullptr heisst "kein
+      // Budget armiert". Als void* gefuehrt, damit dieser Header keine FreeRTOS-Kopfdatei
+      // braucht; gesetzt und verglichen wird ausschliesslich in ups_hid.cpp.
+      //
+      // Atomar, weil zwei Tasks daran vorbeikommen: der Loop-Task armiert, der
+      // NUT-Server-Task liest beim Ausfuehren eines INSTCMD.
+      std::atomic<void *> loop_budget_owner_{nullptr};
+      // millis() beim Armieren. Nur gueltig, solange loop_budget_owner_ gesetzt ist.
+      std::atomic<uint32_t> loop_budget_start_ms_{0};
+      // Im letzten Durchlauf wurde etwas wegen des Budgets abgeschnitten.
+      std::atomic<bool> loop_budget_truncated_{false};
+
       // Zustand der scheibenweisen Neuerkennung (Stufe 1). Der Kandidat wird ueber
       // mehrere update()-Aufrufe hinweg gehalten und erst nach einer erfolgreichen
       // Scheibe nach active_protocol_ uebernommen. Bis dahin bleibt active_protocol_
@@ -422,7 +445,13 @@ namespace esphome
 
       // Core methods
       bool initialize_transport();
+      // Ersterkennung, ein Stueck je update(). Siehe detect_candidate_ und das
+      // Zeitbudget des Loop-Tasks.
       bool detect_protocol();
+      // Einen erkannten Kandidaten in Betrieb nehmen (initialize(), active_protocol_,
+      // detected_protocol). Gemeinsamer Ausgang der beiden Zweige von detect_protocol()
+      // -- zwei Kopien waeren die naechste Stelle, an der eine Zuweisung fehlt.
+      bool adopt_detected_protocol(std::unique_ptr<UpsProtocolBase> protokoll);
       bool read_ups_data();
       void update_sensors();
 
@@ -559,13 +588,76 @@ namespace esphome
       // bleibt stehen, das ist die Historie ueber die gesamte Laufzeit.
       void recovery_reset();
 
+      // Restzeit des Budgets fuer den *rufenden* Task. UINT32_MAX heisst "fuer diesen
+      // Task ist kein Budget armiert", 0 heisst "aufgebraucht". Eine Quelle fuer
+      // loop_budget_expired() und loop_budget_remaining() -- zwei getrennte Rechnungen
+      // waeren die naechste Stelle, an der eine von beiden danebenliegt.
+      uint32_t loop_budget_rest_ms_() const;
+
       // Error rate limiting helpers
       bool should_log_error(ErrorRateLimit& limiter);
       void log_suppressed_errors(ErrorRateLimit& limiter);
 
     public:
+      // ---- Zeitbudget des Loop-Tasks ----
+      //
+      // Warum es das gibt: jeder Control-Transfer wartet auf dem *rufenden* Task
+      // (transport_esp32.cpp, xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms))). Der
+      // rufende Task ist hier der Loop-Task, und der ist beim Task-Watchdog angemeldet
+      // (5 s, PANIC=y). Ein Lesezyklus setzt 14 Reportanfragen ab, jede mit zwei
+      // Versuchen und je protocol_timeout -- konfiguriert 15 s, in Summe also bis zu
+      // 420 s. Schon ein einziger stummer Report reicht fuer die Panik.
+      //
+      // Das Budget wird beim Betreten eines Durchlaufs armiert (LoopBudget) und von
+      // hid_get_report()/hid_set_report() ausgewertet: sie kuerzen die Frist des
+      // einzelnen Transfers auf die Restzeit und verweigern ihn, wenn nichts mehr uebrig
+      // ist. Die Protokolle fragen zusaetzlich selbst (loop_budget_expired()), damit ein
+      // abgebrochener Zyklus als solcher erkennbar ist statt als Reihe stummer Reports.
+      //
+      // **Das Budget gehoert dem Task, der es armiert hat.** Das ist keine Feinheit:
+      // der NUT-Server fuehrt INSTCMD (beeper.*, test.*) in seinem eigenen Task aus
+      // (nut_server.cpp, server_task -> handle_client -> execute_command), und der geht
+      // ueber dieselben hid_set_report()-Wrapper. Ohne die Task-Bindung erbte ein
+      // Kommando von dort die Restzeit eines gerade laufenden update() -- oder wuerde
+      // rundheraus abgelehnt, weil dessen Budget schon aufgebraucht ist. Ein Kommando,
+      // das an einer Frist scheitert, die einem anderen Task gehoert, waere ein Fehler,
+      // den niemand mehr erklaeren kann.
+      //
+      // Fuer einen Task ohne armiertes Budget wird nichts gekuerzt: er ist beim
+      // Task-Watchdog nicht angemeldet, die Frist gilt fuer ihn nicht.
+      void loop_budget_begin();
+      void loop_budget_end();
+      // true, sobald die Frist des *rufenden* Tasks abgelaufen ist. Ohne armiertes
+      // Budget immer false.
+      bool loop_budget_expired() const;
+      // Die Frist, mit der ein Transfer jetzt noch losgeschickt werden darf:
+      // min(wunsch, Restzeit). 0 heisst "gar nicht mehr".
+      uint32_t loop_budget_remaining(uint32_t wunsch_ms) const;
+      // Wurde im *zuletzt* abgeschlossenen Durchlauf etwas wegen des Budgets
+      // abgeschnitten? Geloescht von loop_budget_begin(), gelesen von
+      // publish_usb_state() -- das laeuft am Anfang des naechsten update() und meldet
+      // damit das Ergebnis des vorigen Durchlaufs.
+      bool loop_budget_truncated() const { return loop_budget_truncated_.load(std::memory_order_relaxed); }
+      // Von den Protokollen zu rufen, wenn sie wegen des Budgets abbrechen. Damit steht
+      // der Abbruch auch dann in der Entity, wenn er vor dem ersten Transfer passiert.
+      void note_loop_budget_truncation() { loop_budget_truncated_.store(true, std::memory_order_relaxed); }
+
+      // RAII-Klammer um einen Durchlauf. Von Hand gepflegt waere das Armieren genau der
+      // Merker, der eines Tages auf einem neu hinzugekommenen Ruecksprung stehenbleibt
+      // -- und ein stehengebliebenes Budget kuerzte danach jeden Transfer auf 0.
+      class LoopBudget {
+       public:
+        explicit LoopBudget(UpsHidComponent *parent) : parent_(parent) { parent_->loop_budget_begin(); }
+        LoopBudget(const LoopBudget &) = delete;
+        LoopBudget &operator=(const LoopBudget &) = delete;
+        ~LoopBudget() { parent_->loop_budget_end(); }
+
+       private:
+        UpsHidComponent *parent_;
+      };
+
       // Transport abstraction methods (accessible by protocol classes)
-      esp_err_t hid_get_report(uint8_t report_type, uint8_t report_id, 
+      esp_err_t hid_get_report(uint8_t report_type, uint8_t report_id,
                              uint8_t* data, size_t* data_len, 
                              uint32_t timeout_ms = 1000);
       esp_err_t hid_set_report(uint8_t report_type, uint8_t report_id,
@@ -618,6 +710,19 @@ namespace esphome
       // will, ueberschreibt beides -- EatonProtocol tut es.
       virtual uint8_t detect_slice_count() const { return 0; }
       virtual bool detect_slice(uint8_t /*index*/) { return false; }
+
+      // Hat detect() alle Moeglichkeiten dieses Kandidaten durch?
+      //
+      // Gebraucht wird das von der Ersterkennung: sie haelt den Kandidaten ueber mehrere
+      // update()-Aufrufe hinweg, weil das Zeitbudget des Loop-Tasks nicht fuer alle
+      // Report-IDs auf einmal reicht. false heisst "unterbrochen, bitte noch einmal
+      // rufen", true heisst "durch, der naechste Kandidat ist dran".
+      //
+      // Die Vorgabe ist true: wer sich keinen Fortschritt merkt, faengt beim naechsten
+      // detect() ohnehin von vorne an, und ihn dann festzuhalten hiesse, ihn fuer immer
+      // festzuhalten. Wer die Fortsetzung haben will, merkt sich den Stand und
+      // ueberschreibt beides -- EatonProtocol tut es.
+      virtual bool detect_exhausted() const { return true; }
       virtual bool read_data(UpsData &data) = 0;
       virtual DeviceInfo::DetectedProtocol get_protocol_type() const = 0;
       virtual std::string get_protocol_name() const = 0;

@@ -18,6 +18,8 @@
 #include "esphome/core/application.h"
 #ifdef USE_ESP32
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #endif
 #include <algorithm>
 #include <functional>
@@ -67,6 +69,13 @@ void UpsHidComponent::update() {
   // allen Ruecksprungpunkten, damit sie auch den Zweig "Transport getrennt" erfasst --
   // sonst waere ausgerechnet der stille Dauerausfall der einzige, der nicht zaehlt.
   cycles_since_read_++;
+
+  // Ab hier laeuft die Uhr. Alles, was dieser Durchlauf noch am USB-Bus tut -- Lesen,
+  // Ersterkennung, Erkennungsscheiben, Timerabfrage --, teilt sich
+  // timing::LOOP_BUDGET_MS. Die Klammer steht bewusst *hinter* den drei publish_*:
+  // die veroeffentlichen das Ergebnis des vorigen Durchlaufs, einschliesslich seines
+  // Abbruchmerkers, und ihn vorher zu loeschen hiesse, ihn nie zu zeigen.
+  LoopBudget budget(this);
 
   // Vor der Erholung: gehoeren gemerkter Name und Protokollobjekt ueberhaupt noch zu dem
   // Geraet, das am Bus haengt? Die Antwort steht in der USB-Identitaet, und sie muss vor
@@ -293,6 +302,12 @@ void UpsHidComponent::discard_protocol_on_device_change() {
       recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
     }
     redetect_slice_ = 0;
+
+    // Dasselbe fuer einen halb durchgelaufenen Kandidaten der Ersterkennung: sein Stand
+    // gilt fuer das alte Geraet. Bliebe er stehen, setzte die naechste Ersterkennung bei
+    // einer Report-ID fort, die fuer das neue Geraet nie geprueft wurde.
+    detect_candidate_.reset();
+    detect_candidate_index_ = 0;
   }
 
   known_vendor_id_ = vendor_id;
@@ -1564,14 +1579,81 @@ void UpsHidComponent::dump_config() {
 #endif
 }
 
+// ---- Zeitbudget des Loop-Tasks ----
+
+// Das Handle des rufenden Tasks, als void*. Nur diese Uebersetzungseinheit kennt
+// FreeRTOS; der Header kommt ohne aus.
+static void *aktueller_task() {
+#ifdef USE_ESP32
+  return static_cast<void *>(xTaskGetCurrentTaskHandle());
+#else
+  // Ohne FreeRTOS gibt es nur einen Ausfuehrungsstrang. Ein fester Wert ungleich
+  // nullptr macht die Besitzerpruefung unten zu einer wahren Aussage statt zu einer
+  // Ausnahme.
+  static int einziger_strang = 0;
+  return &einziger_strang;
+#endif
+}
+
+void UpsHidComponent::loop_budget_begin() {
+  loop_budget_start_ms_.store(millis(), std::memory_order_relaxed);
+  loop_budget_owner_.store(aktueller_task(), std::memory_order_release);
+  // Erst hier loeschen, nicht am Ende des Durchlaufs: publish_usb_state() laeuft am
+  // Anfang des naechsten update() und soll das Ergebnis des *vorigen* Durchlaufs
+  // melden. Ein Merker, der am Ende geloescht wird, waere nie zu sehen.
+  loop_budget_truncated_.store(false, std::memory_order_relaxed);
+}
+
+void UpsHidComponent::loop_budget_end() {
+  loop_budget_owner_.store(nullptr, std::memory_order_release);
+}
+
+// Restzeit in Millisekunden, oder UINT32_MAX, wenn fuer den rufenden Task gar kein
+// Budget armiert ist. Ein Task, der das Budget nicht armiert hat, faellt hier heraus --
+// die Begruendung steht bei loop_budget_begin() im Header.
+uint32_t UpsHidComponent::loop_budget_rest_ms_() const {
+  if (loop_budget_owner_.load(std::memory_order_acquire) != aktueller_task()) {
+    return UINT32_MAX;
+  }
+  // Modulo-Subtraktion, damit die Differenz auch ueber den 49-Tage-Umlauf von millis()
+  // hinweg stimmt -- dieselbe Rechnung wie in millis_since_last_read().
+  const uint32_t verbraucht = millis() - loop_budget_start_ms_.load(std::memory_order_relaxed);
+  if (verbraucht >= timing::LOOP_BUDGET_MS) {
+    return 0;
+  }
+  return timing::LOOP_BUDGET_MS - verbraucht;
+}
+
+bool UpsHidComponent::loop_budget_expired() const { return loop_budget_rest_ms_() == 0; }
+
+uint32_t UpsHidComponent::loop_budget_remaining(uint32_t wunsch_ms) const {
+  const uint32_t rest = loop_budget_rest_ms_();
+  return rest == UINT32_MAX ? wunsch_ms : std::min(wunsch_ms, rest);
+}
+
 // Transport abstraction methods
-esp_err_t UpsHidComponent::hid_get_report(uint8_t report_type, uint8_t report_id, 
-                                         uint8_t* data, size_t* data_len, 
+esp_err_t UpsHidComponent::hid_get_report(uint8_t report_type, uint8_t report_id,
+                                         uint8_t* data, size_t* data_len,
                                          uint32_t timeout_ms) {
   if (!transport_) {
     return ESP_ERR_INVALID_STATE;
   }
-  return transport_->hid_get_report(report_type, report_id, data, data_len, timeout_ms);
+  // Die Frist des einzelnen Transfers wird auf die Restzeit des Durchlaufs gekuerzt.
+  // Das ist die Stelle, an der die Zusage "der Loop-Task blockiert nie laenger als
+  // LOOP_BUDGET_MS am Stueck" wirklich haelt: der Aufrufer wartet in
+  // xSemaphoreTake(done_sem, pdMS_TO_TICKS(frist)), und niemand sonst kuerzt diese
+  // Wartezeit. Eine Pruefung, die nur die *Summe* begrenzt, liefe genau am Vorfall
+  // vorbei -- ein einziger stummer Report kostete sonst protocol_timeout (15 s) am
+  // Stueck und damit die Watchdog-Panik, gegen die dieser ganze Umbau gebaut ist.
+  // Ausserhalb eines armierten Budgets bleibt timeout_ms unveraendert.
+  const uint32_t frist = loop_budget_remaining(timeout_ms);
+  if (frist == 0) {
+    note_loop_budget_truncation();
+    ESP_LOGD(TAG, "Zeitbudget aufgebraucht -- Report 0x%02X (Typ 0x%02X) wird nicht mehr angefragt",
+             report_id, report_type);
+    return ESP_ERR_TIMEOUT;
+  }
+  return transport_->hid_get_report(report_type, report_id, data, data_len, frist);
 }
 
 esp_err_t UpsHidComponent::hid_set_report(uint8_t report_type, uint8_t report_id,
@@ -1580,12 +1662,38 @@ esp_err_t UpsHidComponent::hid_set_report(uint8_t report_type, uint8_t report_id
   if (!transport_) {
     return ESP_ERR_INVALID_STATE;
   }
-  return transport_->hid_set_report(report_type, report_id, data, data_len, timeout_ms);
+  // Gleiche Kuerzung wie in hid_get_report(), gleicher Grund. Ein Schreibzugriff kommt
+  // heute nur ueber eine Entity (Summer, Verzoegerungen, Abschaltschwelle) -- und der
+  // laeuft ebenfalls auf dem Loop-Task.
+  const uint32_t frist = loop_budget_remaining(timeout_ms);
+  if (frist == 0) {
+    note_loop_budget_truncation();
+    ESP_LOGD(TAG, "Zeitbudget aufgebraucht -- Report 0x%02X (Typ 0x%02X) wird nicht mehr geschrieben",
+             report_id, report_type);
+    return ESP_ERR_TIMEOUT;
+  }
+  return transport_->hid_set_report(report_type, report_id, data, data_len, frist);
 }
 
 esp_err_t UpsHidComponent::get_string_descriptor(uint8_t string_index, std::string& result) {
   if (!transport_) {
     return ESP_ERR_INVALID_STATE;
+  }
+  // Der Weg zu den Geraetetexten ist derselbe wie bei einem Report: ein Control-Transfer,
+  // auf den der rufende Task wartet. Report 0x10 loest bis zu sieben davon aus (Chemie,
+  // Hersteller, Modell, Produkt, Referenz, Seriennummer, Version) -- unbegrenzt waeren
+  // das 7 s auf dem Loop-Task, allein fuer Texte, die sich nie aendern.
+  //
+  // Anders als hid_get_report() kann diese Frist nicht gekuerzt werden: der Transport
+  // wartet fest mit timing::USB_SEMAPHORE_TIMEOUT_MS, und dafuer die
+  // Transportschnittstelle umzubauen verlangt dieser Task nicht. Stattdessen wird der
+  // Transfer nur begonnen, wenn die volle Frist noch ins Budget passt. Damit bleibt die
+  // Summe eingehalten, ohne dass irgendwo eine halbe Wartezeit entsteht.
+  if (loop_budget_remaining(timing::USB_SEMAPHORE_TIMEOUT_MS) < timing::USB_SEMAPHORE_TIMEOUT_MS) {
+    note_loop_budget_truncation();
+    ESP_LOGD(TAG, "Zeitbudget reicht nicht mehr fuer den Textdeskriptor %u", string_index);
+    result.clear();
+    return ESP_ERR_TIMEOUT;
   }
   return transport_->get_string_descriptor(string_index, result);
 }
@@ -1647,42 +1755,19 @@ bool UpsHidComponent::initialize_transport() {
   return true;
 }
 
-bool UpsHidComponent::detect_protocol() {
-  if (!transport_ || !transport_->is_connected()) {
-    ESP_LOGE(TAG, "Cannot detect protocol - transport not connected");
-    return false;
-  }
-  
-  uint16_t vendor_id = transport_->get_vendor_id();
-  
-  if (protocol_selection_ == "auto") {
-    // Automatic protocol detection based on vendor ID
-    ESP_LOGD(TAG, "Auto-detecting protocol for vendor 0x%04X using factory", vendor_id);
-    active_protocol_ = ProtocolFactory::create_for_vendor(vendor_id, this);
-  } else {
-    // Manual protocol selection via factory
-    ESP_LOGD(TAG, "Using manually selected protocol: %s", protocol_selection_.c_str());
-    active_protocol_ = ProtocolFactory::create_by_name(protocol_selection_, this);
-  }
-  
-  if (!active_protocol_) {
-    ESP_LOGE(TAG, "Failed to create protocol (selection: %s, vendor: 0x%04X)", 
-             protocol_selection_.c_str(), vendor_id);
-    return false;
-  }
-  
-  ESP_LOGI(TAG, "Successfully created protocol: %s", active_protocol_->get_protocol_name().c_str());
-  
-  // Initialize the protocol (detection already done by factory)
-  if (!active_protocol_->initialize()) {
+bool UpsHidComponent::adopt_detected_protocol(std::unique_ptr<UpsProtocolBase> protokoll) {
+  ESP_LOGI(TAG, "Successfully created protocol: %s", protokoll->get_protocol_name().c_str());
+
+  if (!protokoll->initialize()) {
     ESP_LOGE(TAG, "Protocol initialization failed");
-    active_protocol_.reset();
     return false;
   }
-  
-  ESP_LOGI(TAG, "Protocol initialized: %s", 
+
+  active_protocol_ = std::move(protokoll);
+
+  ESP_LOGI(TAG, "Protocol initialized: %s",
            active_protocol_->get_protocol_name().c_str());
-  
+
   // Set the detected protocol in ups_data_ after successful detection
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
@@ -1690,6 +1775,90 @@ bool UpsHidComponent::detect_protocol() {
   }
 
   return true;
+}
+
+bool UpsHidComponent::detect_protocol() {
+  if (!transport_ || !transport_->is_connected()) {
+    ESP_LOGE(TAG, "Cannot detect protocol - transport not connected");
+    return false;
+  }
+
+  const uint16_t vendor_id = transport_->get_vendor_id();
+
+  if (protocol_selection_ != "auto") {
+    // Handverdrahtet: hier wird ueberhaupt nichts erkannt, create_by_name() ruft kein
+    // detect(). Das war schon vorher so und bleibt es -- wer das Protokoll nennt, will
+    // keine Suche.
+    ESP_LOGD(TAG, "Using manually selected protocol: %s", protocol_selection_.c_str());
+    auto protokoll = ProtocolFactory::create_by_name(protocol_selection_, this);
+    if (!protokoll) {
+      ESP_LOGE(TAG, "Failed to create protocol (selection: %s, vendor: 0x%04X)",
+               protocol_selection_.c_str(), vendor_id);
+      return false;
+    }
+    return adopt_detected_protocol(std::move(protokoll));
+  }
+
+  // Hier stand create_for_vendor(). Das ruft detect() jedes Kandidaten selbst und legt
+  // damit den gesamten Erkennungsbaum in einen einzigen update()-Aufruf: fuer Eaton vier
+  // Report-IDs x zwei Versuche, danach der Generic-HID-Fallback mit seiner eigenen
+  // Liste. Mit protocol_timeout (konfiguriert 15 s) sind das Minuten auf dem Loop-Task,
+  // gegen ein Watchdogfenster von 5 s mit Panik -- und das ausgerechnet beim Start, also
+  // in genau dem Zustand, in dem ein stummes Geraet die Bruecke in eine Neustartschleife
+  // schickt, aus der sie nie herausfindet.
+  //
+  // Stattdessen holt die Ersterkennung die Kandidatenliste selbst (dieselbe Reihenfolge:
+  // Vendor-Protokolle nach Prioritaet, danach die Fallback-Liste) und arbeitet sie unter
+  // dem Zeitbudget des Loop-Tasks ab. Der Kandidat ueberlebt den Ruecksprung aus
+  // update(); reicht das Budget nicht, macht der naechste Poll dort weiter, wo dieser
+  // aufgehoert hat.
+  if (!detect_candidate_) {
+    auto kandidaten = ProtocolFactory::get_protocols_for_vendor(vendor_id);
+    if (kandidaten.empty()) {
+      ESP_LOGE(TAG, "Kein Protokollkandidat fuer Vendor 0x%04X registriert", vendor_id);
+      detect_candidate_index_ = 0;
+      return false;
+    }
+    if (detect_candidate_index_ >= kandidaten.size()) {
+      // Alle Kandidaten waren durch. Von vorn -- ein Geraet, das beim ersten Durchgang
+      // schwieg, kann beim naechsten antworten; genau darauf wartet dieser Zweig.
+      detect_candidate_index_ = 0;
+    }
+    detect_candidate_ = kandidaten[detect_candidate_index_].creator(this);
+    if (!detect_candidate_) {
+      ESP_LOGE(TAG, "Ersterkennung: Kandidat '%s' laesst sich nicht anlegen",
+               kandidaten[detect_candidate_index_].name.c_str());
+      detect_candidate_index_ = 0;
+      return false;
+    }
+    ESP_LOGD(TAG, "Ersterkennung: Kandidat %u von %u ('%s') fuer Vendor 0x%04X",
+             static_cast<unsigned>(detect_candidate_index_ + 1),
+             static_cast<unsigned>(kandidaten.size()),
+             detect_candidate_->get_protocol_name().c_str(), vendor_id);
+  }
+
+  if (detect_candidate_->detect()) {
+    auto protokoll = std::move(detect_candidate_);
+    detect_candidate_.reset();
+    detect_candidate_index_ = 0;
+    return adopt_detected_protocol(std::move(protokoll));
+  }
+
+  if (!detect_candidate_->detect_exhausted()) {
+    // Unterbrochen, nicht gescheitert: das Budget war alle, der Kandidat hat noch
+    // Moeglichkeiten. Er bleibt stehen und macht beim naechsten Poll weiter. Kein
+    // note_detect_failure() von hier -- das verbucht update() ohnehin fuer den ganzen
+    // Aufruf, und ein zweiter Zaehler an dieser Stelle machte die Anzeige unbrauchbar.
+    ESP_LOGD(TAG, "Ersterkennung: '%s' unterbrochen, Fortsetzung beim naechsten Poll",
+             detect_candidate_->get_protocol_name().c_str());
+    return false;
+  }
+
+  ESP_LOGD(TAG, "Ersterkennung: '%s' hat auf keine seiner Report-IDs geantwortet",
+           detect_candidate_->get_protocol_name().c_str());
+  detect_candidate_.reset();
+  detect_candidate_index_++;
+  return false;
 }
 
 bool UpsHidComponent::read_ups_data() {
@@ -1760,11 +1929,13 @@ void UpsHidComponent::publish_usb_state() {
   //
   // conn meldet bewusst den Transportzustand und nicht das Mitglied connected_.
   // connected_ wird im Betrieb genau einmal beschrieben, unmittelbar nach
-  // transport_->initialize() (initialize_transport()) -- und das kehrt zurueck, *bevor*
-  // der Bus enumeriert ist (transport_esp32.cpp, Esp32UsbTransport::initialize()); true
-  // wird der Zustand im Transport erst spaeter aus dem Client-Task heraus. connected_
-  // ist damit kein ungesetztes Feld, sondern ein veralteter Altwert aus der Sekunde vor
-  // der Enumeration, und er wird danach nie wieder nachgefuehrt. Die einzige weitere
+  // transport_->initialize() (initialize_transport()) -- also eine einzige Momentaufnahme
+  // aus der Sekunde des Systemstarts. Ob sie true oder false zeigt, haengt allein daran,
+  // ob zufaellig schon ein Geraet enumeriert war, als Esp32UsbTransport::initialize()
+  // seine open_enumerated_devices() lief; in aller Regel meldet sich das Geraet erst
+  // spaeter ueber USB_HOST_CLIENT_EVENT_NEW_DEV, und diesen Uebergang sieht connected_
+  // nie. Es ist damit kein ungesetztes Feld, sondern ein Altwert, der nach dem Start nie
+  // wieder nachgefuehrt wird -- und deshalb hier nicht benutzt. Die einzige weitere
   // Zuweisung steht in cleanup(), und cleanup() hat im ganzen Projekt keinen Aufrufer.
   // is_connected() des Transports ist die Bedingung, an der update() oben tatsaechlich
   // abbiegt -- und nur die beantwortet M5.
@@ -1787,16 +1958,23 @@ void UpsHidComponent::publish_usb_state() {
   // Ein angehaengtes "?" heisst: Stufe 4 hat aufgegeben, das Neustart-Budget ist
   // erschoepft und die Leiter versucht nichts mehr.
   //
+  // trunc meldet, ob der *vorige* Durchlauf wegen des Zeitbudgets abgebrochen wurde
+  // (timing::LOOP_BUDGET_MS). Das gehoert nach aussen, weil ein abgebrochener Zyklus
+  // trotzdem ein Erfolg sein kann -- er hat dann den Pflichtreport gelesen und nur die
+  // Nebenwerte liegenlassen. Ohne dieses Feld saehe eine Reihe von Zyklen mit fehlenden
+  // Messwerten wie ein Geraetefehler aus, obwohl es die eigene Bremse war.
+  //
   // Zur Puffergroesse: der laengste Suffix ist
-  // " | conn=1 proto=1 rd=4294967295 det=4294967295 cyc=4294967295 rec=4/4294967295/4294967295/4294967295/4294967295!?"
-  // = 114 Zeichen plus Null.
+  // " | conn=1 proto=1 rd=4294967295 det=4294967295 cyc=4294967295 trunc=1 rec=4/4294967295/4294967295/4294967295/4294967295!?"
+  // = 122 Zeichen plus Null.
   char suffix[160];
-  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u rec=%u/%u/%u/%u/%u%s%s",
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d rd=%u det=%u cyc=%u trunc=%d rec=%u/%u/%u/%u/%u%s%s",
            (transport_ && transport_->is_connected()) ? 1 : 0,
            active_protocol_ ? 1 : 0,
            static_cast<unsigned>(read_failures_),
            static_cast<unsigned>(detect_failures_),
            static_cast<unsigned>(cycles_since_read_),
+           loop_budget_truncated() ? 1 : 0,
            static_cast<unsigned>(recovery_stage_),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REDETECT_PROTOCOL)].total_attempts),
            static_cast<unsigned>(recovery_[static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE)].total_attempts),

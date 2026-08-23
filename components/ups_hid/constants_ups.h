@@ -25,6 +25,23 @@ namespace timing {
     static constexpr uint32_t USB_SEMAPHORE_TIMEOUT_MS = 1000;         // 1 second  
     static constexpr uint32_t USB_CLIENT_EVENT_TIMEOUT_MS = 100;       // 100ms for event polling
 
+    // Zeitbudget eines einzelnen Durchlaufs auf dem Loop-Task.
+    //
+    // Der Loop-Task ist beim Task-Watchdog angemeldet (esphome/components/esp32/hal.cpp:
+    // esp_task_wdt_add(nullptr)), der Watchdog steht auf 5 s mit CONFIG_ESP_TASK_WDT_
+    // PANIC=y, und waehrend eines update() fuettert ihn niemand: Application::setup()
+    // und der Loop rufen feed_wdt() *zwischen* den Komponenten, nicht in ihnen
+    // (core/application.cpp:77,98). Eine Watchdog-Panik ist ausserdem kein
+    // App.safe_reboot() -- sie geht an der Selbstbegrenzung der Erholungsstufe 4 vorbei
+    // und zaehlt in keinem Budget. Genau das ist die Bootschleife, gegen die diese
+    // Firmware gebaut ist.
+    //
+    // 2500 ms sind die Haelfte des Fensters. Die andere Haelfte ist Luft fuer alles, was
+    // im selben Durchlauf noch passiert (die uebrigen Komponenten des Loops, der
+    // NUT-Server, die API) und fuer den einen Transfer, der die Grenze gerade
+    // ueberschreitet, wenn sie geprueft wird.
+    static constexpr uint32_t LOOP_BUDGET_MS = 2500;
+
     // So alt darf der zwischengespeicherte Stand von usb_host_lib_info() hoechstens
     // sein, bevor device_count() ehrlich "unbekannt" (-1) meldet.
     //

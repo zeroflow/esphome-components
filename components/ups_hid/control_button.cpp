@@ -47,8 +47,16 @@ void UpsHidButton::press_action() {
     return;
   }
 
+  // Ein Knopfdruck laeuft aus der API-Schleife heraus auf dem Loop-Task, also unter
+  // demselben Task-Watchdog wie update() (5 s, PANIC=y). Die Aktionen darunter setzen
+  // bis zu drei Control-Transfer ab -- beeper_mute() liest erst 0x1f und schreibt dann
+  // --, jeden mit protocol_timeout (konfiguriert 15 s). Ohne diese Klammer waere ein
+  // stummes Geraet ein Panik-Neustart per Knopfdruck, und der geht an der
+  // Selbstbegrenzung der Erholungsstufe 4 vorbei.
+  UpsHidComponent::LoopBudget budget(parent_);
+
   bool success = false;
-  
+
   if (button_type_ == BUTTON_TYPE_BEEPER) {
     ESP_LOGI(BUTTON_TAG, "Executing beeper action: %s", beeper_action_.c_str());
     

@@ -15,12 +15,20 @@ class EatonProtocol : public UpsProtocolBase {
   bool detect() override;
   bool initialize() override;
 
-  // Scheibenweise Erkennung fuer den Wiederanlauf. Eine Scheibe ist genau ein
+  // Scheibenweise Erkennung, benutzt vom Wiederanlauf (Erholungsstufe 1, eine Scheibe je
+  // update()) und von der Ersterkennung (so viele, wie das Zeitbudget hergibt). Eine
+  // Scheibe ist genau ein
   // Control-Transfer: eine der vier Report-IDs aus detect(), einmal als Feature- und
   // einmal als Input-Report. Begruendung und Zeitbudget stehen bei der Umsetzung in
   // protocol_eaton.cpp.
   uint8_t detect_slice_count() const override;
   bool detect_slice(uint8_t index) override;
+
+  // Die Ersterkennung benutzt dieselben Scheiben, kann aber mehrere je update()
+  // ausfuehren, solange das Zeitbudget des Loop-Tasks reicht. detect_resume_ merkt sich,
+  // wo der letzte Aufruf aufgehoert hat -- ohne das finge jeder Poll wieder bei der
+  // ersten Report-ID an und die spaeteren kaemen nie an die Reihe.
+  bool detect_exhausted() const override;
   bool read_data(UpsData &data) override;
   DeviceInfo::DetectedProtocol get_protocol_type() const override { return DeviceInfo::PROTOCOL_EATON_HID; }
   std::string get_protocol_name() const override { return "Eaton HID"; }
@@ -165,6 +173,10 @@ class EatonProtocol : public UpsProtocolBase {
 
     HidReport() : report_id(0) {}
   };
+
+  // Naechste Scheibe, die detect() probieren wird. Erreicht sie detect_slice_count(),
+  // ist der Kandidat durch (detect_exhausted()).
+  uint8_t detect_resume_ = 0;
 
   // Eaton-specific scaling factors
   float battery_voltage_scale_ = 1.0f;

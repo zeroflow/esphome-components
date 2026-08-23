@@ -38,8 +38,11 @@ static const uint8_t EATON_PRESENT_GOOD                     = 0x20;
 static const uint8_t EATON_PRESENT_INTERNAL_FAILURE         = 0x40;
 static const uint8_t EATON_PRESENT_NEED_REPLACEMENT         = 0x80;
 
+bool EatonProtocol::detect_exhausted() const { return detect_resume_ >= detect_slice_count(); }
+
 bool EatonProtocol::detect() {
-  ESP_LOGD(EATON_TAG, "Detecting Eaton HID protocol");
+  ESP_LOGD(EATON_TAG, "Detecting Eaton HID protocol (ab Scheibe %u)",
+           static_cast<unsigned>(detect_resume_));
 
   // Check device connection status first
   if (!parent_->is_device_connected()) {
@@ -47,31 +50,60 @@ bool EatonProtocol::detect() {
     return false;
   }
 
-  // Give device time to initialize after connection (same as APC)
-  vTaskDelay(pdMS_TO_TICKS(timing::USB_INITIALIZATION_DELAY_MS));
+  // Hier stand eine Schleife ueber die vier Report-IDs, jede ueber read_hid_report() und
+  // damit mit parent_->get_protocol_timeout() -- konfiguriert 15 s, zwei Versuche je ID,
+  // in Summe bis zu 120 s am Stueck auf dem Loop-Task. Der Task-Watchdog steht auf 5 s
+  // mit Panik, und diese Erkennung laeuft nicht in setup(), sondern im ersten update();
+  // ein Geraet, das beim Start schweigt, schickte die Bruecke damit in eine
+  // Neustartschleife, aus der sie nie herausfindet. Das faellt heute nur deshalb nicht
+  // auf, weil die Ellipse ECO ueber Report 0x06 sofort antwortet.
+  //
+  // Jetzt laeuft die Erkennung ueber dieselben Scheiben wie der Wiederanlauf: eine
+  // Scheibe ist genau ein Control-Transfer mit
+  // timing::USB_CONTROL_TRANSFER_TIMEOUT_MS (1 s). Bei der Erkennung geht es nur um die
+  // Frage, ob ueberhaupt jemand antwortet -- dafuer ist protocol_timeout die falsche
+  // Groesse. Wie viele Scheiben in diesen Aufruf passen, entscheidet das Zeitbudget des
+  // Loop-Tasks; der Rest folgt im naechsten update(). detect_resume_ haelt den Stand.
+  const uint8_t scheiben = detect_slice_count();
 
-  HidReport test_report;
+  if (detect_resume_ == 0) {
+    // Nur vor der allerersten Scheibe: dem Geraet Zeit nach dem Verbindungsaufbau geben
+    // (so macht es auch APC). Zwischen den uebrigen Scheiben braucht es keine Pause --
+    // dort liegt entweder gar nichts oder ein ganzes Poll-Intervall dazwischen, und das
+    // ist um Groessenordnungen mehr als die 50 ms, die hier frueher standen.
+    vTaskDelay(pdMS_TO_TICKS(timing::USB_INITIALIZATION_DELAY_MS));
+  }
 
-  for (uint8_t report_id : DETECT_REPORT_IDS) {
-    // Check device connection before each report attempt
+  while (detect_resume_ < scheiben) {
     if (!parent_->is_device_connected()) {
       ESP_LOGD(EATON_TAG, "Device disconnected during protocol detection");
       return false;
     }
 
-    ESP_LOGD(EATON_TAG, "Testing report ID 0x%02X...", report_id);
-
-    if (read_hid_report(report_id, test_report)) {
-      ESP_LOGI(EATON_TAG, "Eaton HID protocol detected via report 0x%02X (%zu bytes)",
-               report_id, test_report.data.size());
-      return true;
+    if (parent_->loop_budget_expired()) {
+      // Kein Fehlschlag: der Kandidat hat noch Scheiben, nur dieser Durchlauf ist zu
+      // Ende. detect_exhausted() meldet das dem Aufrufer, der den Kandidaten stehen
+      // laesst.
+      parent_->note_loop_budget_truncation();
+      ESP_LOGD(EATON_TAG, "Erkennung: Zeitbudget aufgebraucht vor Scheibe %u von %u",
+               static_cast<unsigned>(detect_resume_), static_cast<unsigned>(scheiben));
+      return false;
     }
 
-    // Small delay between attempts
-    vTaskDelay(pdMS_TO_TICKS(timing::REPORT_RETRY_DELAY_MS));
+    const uint8_t scheibe = detect_resume_;
+    detect_resume_++;
+
+    if (detect_slice(scheibe)) {
+      // Erkannt. Der Stand wird zurueckgesetzt, damit ein spaeterer Aufruf desselben
+      // Objekts wieder von vorn beginnt.
+      detect_resume_ = 0;
+      return true;
+    }
   }
 
   ESP_LOGD(EATON_TAG, "Eaton HID protocol not detected");
+  // detect_resume_ bleibt bewusst auf scheiben stehen: daran erkennt der Aufrufer, dass
+  // dieser Kandidat durch ist und der naechste an die Reihe kommt.
   return false;
 }
 
@@ -88,7 +120,7 @@ bool EatonProtocol::detect_slice(uint8_t index) {
   }
 
   if (!parent_->is_device_connected()) {
-    ESP_LOGD(EATON_TAG, "Wiederanlauf: Geraet nicht verbunden, Scheibe %u entfaellt", index);
+    ESP_LOGD(EATON_TAG, "Scheibenerkennung: Geraet nicht verbunden, Scheibe %u entfaellt", index);
     return false;
   }
 
@@ -111,12 +143,12 @@ bool EatonProtocol::detect_slice(uint8_t index) {
   esp_err_t ret = parent_->hid_get_report(report_type, report_id, buffer, &buffer_len,
                                           timing::USB_CONTROL_TRANSFER_TIMEOUT_MS);
   if (ret == ESP_OK && buffer_len > 0) {
-    ESP_LOGI(EATON_TAG, "Wiederanlauf: Eaton HID ueber Report 0x%02X (Typ 0x%02X, %zu Byte) erkannt",
+    ESP_LOGI(EATON_TAG, "Scheibenerkennung: Eaton HID ueber Report 0x%02X (Typ 0x%02X, %zu Byte) erkannt",
              report_id, report_type, buffer_len);
     return true;
   }
 
-  ESP_LOGD(EATON_TAG, "Wiederanlauf: Scheibe %u (Report 0x%02X, Typ 0x%02X) ohne Antwort: %s",
+  ESP_LOGD(EATON_TAG, "Scheibenerkennung: Scheibe %u (Report 0x%02X, Typ 0x%02X) ohne Antwort: %s",
            index, report_id, report_type, esp_err_to_name(ret));
   return false;
 }
@@ -167,31 +199,49 @@ bool EatonProtocol::read_data(UpsData &data) {
   bool any_report = false;
   bool status_ok = false;
 
-  // Read general device information
-  HidReport device_info_report;
-  if (read_hid_report(DEVICE_INFORMATION_REPORT_ID, device_info_report)) {
-    parse_device_information_report(device_info_report, data);
-    any_report = true;
-  }
+  // ---- Zeitbudget und Reihenfolge ----
+  //
+  // Ein Zyklus setzt vierzehn Reportanfragen ab, jede mit zwei Versuchen (erst Feature,
+  // dann Input) und jede mit parent_->get_protocol_timeout() -- konfiguriert 15 s. Ohne
+  // Grenze sind das bis zu 420 s am Stueck auf dem Loop-Task, gegen ein Watchdogfenster
+  // von 5 s mit Panik. Vor jeder Anfrage wird deshalb gefragt, ob das Budget des
+  // Durchlaufs noch reicht; reicht es nicht, endet der Zyklus mit dem, was bis dahin
+  // gelesen wurde. Die Frist des einzelnen Transfers kuerzt zusaetzlich
+  // UpsHidComponent::hid_get_report() auf die Restzeit -- eine Pruefung, die nur die
+  // Summe begrenzt, liefe an der Sache vorbei, weil schon ein einziger stummer Report
+  // 15 s am Stueck kostet.
+  //
+  // Zwei Dinge daran sind wichtig:
+  //
+  // 1. Der Abbruch ist *kein* Fehler. Ein wegen Budget abgebrochener Zyklus, der 0x01
+  //    gelesen hat, gilt als Erfolg -- er hat den Netzzustand, und nur der entscheidet
+  //    (siehe status_ok oben). Andernfalls liefe die eigene Bremse als Ausloeser in die
+  //    Erholungsleiter und erzeugte genau die Instabilitaet, gegen die sie gebaut ist.
+  //
+  // 2. Genau deshalb steht 0x01 jetzt zuerst, gefolgt von 0x06 und 0x08: ein knappes
+  //    Budget darf nicht ausgerechnet die Reports verschlucken, an denen der Zyklus
+  //    haengt. Vorher stand 0x01 an vierter Stelle.
+  //
+  // Nachgeprueft, dass keine Auswertung von einer frueheren abhaengt: die einzige
+  // Reihenfolgeabhaengigkeit, die es hier je gab, war Befund 1 aus
+  // docs/code-review-hid-nut.md -- 0x01 ueberschrieb battery.charge_low aus 0x08. Sie ist
+  // aufgeloest, seit die Geraetewarnung in battery.low_battery_flag steht und
+  // charge_low unangetastet laesst. Kein anderer aktiver Parser schreibt in ein Feld,
+  // das ein anderer liest: power.status und battery.status setzt allein 0x01, und
+  // parse_overload_report(), der einzige weitere Schreiber von power.status, ist
+  // auskommentiert.
+  bool budget_abbruch = false;
+  auto budget_reicht = [&]() {
+    if (parent_->loop_budget_expired()) {
+      budget_abbruch = true;
+      return false;
+    }
+    return true;
+  };
 
-  // Core sensors (essential for operation)
-  // Read battery capacity limits (Report 0x08)
-  HidReport battery_capacity_report;
-  if (read_hid_report(BATTERY_CAPACITY_REPORT_ID, battery_capacity_report)) {
-    parse_battery_capacity_report(battery_capacity_report, data);
-    any_report = true;
-  }
-
-  // Read battery level and runtime (Report 0x06)
-  HidReport battery_runtime_report;
-  if (read_hid_report(BATTERY_RUNTIME_REPORT_ID, battery_runtime_report)) {
-    parse_battery_runtime_report(battery_runtime_report, data);
-    any_report = true;
-  }
-
-  // Read status flags (Report 0x01)
+  // Read status flags (Report 0x01) -- der Pflichtreport, deshalb zuerst
   HidReport status_report;
-  if (read_hid_report(PRESENT_STATUS_REPORT_ID, status_report)) {
+  if (budget_reicht() && read_hid_report(PRESENT_STATUS_REPORT_ID, status_report)) {
     any_report = true;
     // Nicht das blosse Antworten zaehlt, sondern das gelungene Auswerten: ein zu
     // kurzer Report laesst parse_present_status_report() ohne jede Zuweisung
@@ -200,29 +250,57 @@ bool EatonProtocol::read_data(UpsData &data) {
     status_ok = parse_present_status_report(status_report, data);
   }
 
+  // Read battery level and runtime (Report 0x06). Zusammen mit 0x08 die Grundlage von
+  // BatteryData::is_low() und damit das Naechstwichtige nach dem Netzzustand.
+  HidReport battery_runtime_report;
+  if (budget_reicht() && read_hid_report(BATTERY_RUNTIME_REPORT_ID, battery_runtime_report)) {
+    parse_battery_runtime_report(battery_runtime_report, data);
+    any_report = true;
+  }
+
+  // Read battery capacity limits (Report 0x08) -- die vom Geraet gemeldete
+  // Abschaltschwelle, die zweite Haelfte von is_low().
+  HidReport battery_capacity_report;
+  if (budget_reicht() && read_hid_report(BATTERY_CAPACITY_REPORT_ID, battery_capacity_report)) {
+    parse_battery_capacity_report(battery_capacity_report, data);
+    any_report = true;
+  }
+
+  // Ab hier nur noch Messwerte und Einstellungen. Faellt eine dieser Anfragen dem Budget
+  // zum Opfer, bleibt der Zyklus trotzdem gueltig.
+
+  // Read general device information (Report 0x10). Loest bis zu sieben
+  // Textdeskriptor-Transfers aus und ist damit die teuerste Anfrage des Zyklus -- die
+  // Texte aendern sich nie, sie stehen deshalb hinter allem, was sich aendert.
+  HidReport device_info_report;
+  if (budget_reicht() && read_hid_report(DEVICE_INFORMATION_REPORT_ID, device_info_report)) {
+    parse_device_information_report(device_info_report, data);
+    any_report = true;
+  }
+
   // Read input voltage status report (Report 0x03)
   HidReport voltage_status_report;
-  if (read_hid_report(VOLTAGE_STATUS_REPORT_ID, voltage_status_report)) {
+  if (budget_reicht() && read_hid_report(VOLTAGE_STATUS_REPORT_ID, voltage_status_report)) {
     parse_voltage_status_report(voltage_status_report, data);
     any_report = true;
   }
 
   // Read output voltage (Report 0x0e)
   HidReport output_voltage_report;
-  if (read_hid_report(OUTPUT_VOLTAGE_REPORT_ID, output_voltage_report)) {
+  if (budget_reicht() && read_hid_report(OUTPUT_VOLTAGE_REPORT_ID, output_voltage_report)) {
     parse_output_voltage_report(output_voltage_report, data);
     any_report = true;
   }
 
   // Read output voltage nominal (Report 0x12)
   HidReport config_voltage_report;
-  if (read_hid_report(CONFIG_VOLTAGE_REPORT_ID, config_voltage_report)) {
+  if (budget_reicht() && read_hid_report(CONFIG_VOLTAGE_REPORT_ID, config_voltage_report)) {
     parse_config_voltage_report(config_voltage_report, data);
   }
 
   // Read load percentage (Report 0x07)
   HidReport battery_system_report;
-  if (read_hid_report(BATTERY_SYSTEM_REPORT_ID, battery_system_report)) {
+  if (budget_reicht() && read_hid_report(BATTERY_SYSTEM_REPORT_ID, battery_system_report)) {
     parse_battery_system_report(battery_system_report, data);
     any_report = true;
   }
@@ -244,24 +322,24 @@ bool EatonProtocol::read_data(UpsData &data) {
 
   // Read input transfer limits (Report 0x13)
   HidReport input_transfer_high_report;
-  if (read_hid_report(INPUT_TRANSFER_HIGH_REPORT_ID, input_transfer_high_report)) {
+  if (budget_reicht() && read_hid_report(INPUT_TRANSFER_HIGH_REPORT_ID, input_transfer_high_report)) {
     parse_input_transfer_high_report(input_transfer_high_report, data);
   }
 
   // Read input transfer limits (Report 0x14)
   HidReport input_transfer_low_report;
-  if (read_hid_report(INPUT_TRANSFER_LOW_REPORT_ID, input_transfer_low_report)) {
+  if (budget_reicht() && read_hid_report(INPUT_TRANSFER_LOW_REPORT_ID, input_transfer_low_report)) {
     parse_input_transfer_low_report(input_transfer_low_report, data);
   }
 
   // Read delay settings (Reports 0x09, 0x0a)
   HidReport delay_shutdown_report;
-  if (read_hid_report(DELAY_SHUTDOWN_REPORT_ID, delay_shutdown_report)) {
+  if (budget_reicht() && read_hid_report(DELAY_SHUTDOWN_REPORT_ID, delay_shutdown_report)) {
     parse_delay_shutdown_report(delay_shutdown_report, data);
   }
 
   HidReport delay_start_report;
-  if (read_hid_report(DELAY_START_REPORT_ID, delay_start_report)) {
+  if (budget_reicht() && read_hid_report(DELAY_START_REPORT_ID, delay_start_report)) {
     parse_delay_start_report(delay_start_report, data);
   }
 
@@ -285,7 +363,7 @@ bool EatonProtocol::read_data(UpsData &data) {
 */
   // Read beeper status (Report 0x1f)
   HidReport beeper_status_report;
-  if (read_hid_report(BEEPER_STATUS_REPORT_ID, beeper_status_report)) {
+  if (budget_reicht() && read_hid_report(BEEPER_STATUS_REPORT_ID, beeper_status_report)) {
     parse_beeper_status_report(beeper_status_report, data);
   }
 
@@ -297,7 +375,22 @@ bool EatonProtocol::read_data(UpsData &data) {
 
   // Set frequency to NaN - not available for Eaton CP1500 model
   // Try to read frequency from HID reports
-  read_frequency_data(data);
+  if (budget_reicht()) {
+    read_frequency_data(data);
+  }
+
+  if (budget_abbruch) {
+    // Genau eine Zeile je abgebrochenem Zyklus, nicht je uebersprungenem Report. Ohne
+    // sie ist die Ursachensuche beim naechsten Mal wieder blind: von aussen saehe ein
+    // abgebrochener Zyklus wie ein Geraet aus, das nur noch die Haelfte liefert. Die
+    // Entity usb_state fuehrt denselben Zustand als trunc=1.
+    parent_->note_loop_budget_truncation();
+    ESP_LOGW(EATON_TAG,
+             "Eaton: Lesezyklus wegen Zeitbudget des Loop-Tasks abgebrochen -- Pflichtreport 0x%02X %s",
+             PRESENT_STATUS_REPORT_ID,
+             status_ok ? "war gelesen, der Zyklus gilt als Erfolg"
+                       : "fehlt, der Zyklus gilt als gescheitert");
+  }
 
   if (status_ok) {
     ESP_LOGD(EATON_TAG, "Eaton data read completed successfully");

@@ -26,6 +26,12 @@ void UpsControlNumber::control(float value) {
     return;
   }
   
+  // Wie beim Knopf: dieser Aufruf kommt aus der API-Schleife und laeuft damit auf dem
+  // Loop-Task, unter dem Task-Watchdog (5 s, PANIC=y). set_battery_charge_low() liest
+  // und schreibt, jeweils mit protocol_timeout (konfiguriert 15 s). Die Klammer
+  // begrenzt, wie lange dieser Durchlauf am USB-Bus haengen darf.
+  UpsHidComponent::LoopBudget budget(this->parent_);
+
   // Call parent to set the delay value via USB HID
   bool success = false;
   switch (this->number_type_) {
