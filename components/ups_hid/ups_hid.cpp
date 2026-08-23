@@ -59,13 +59,24 @@ void UpsHidComponent::update() {
     if (detect_protocol()) {
       ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
       consecutive_failures_ = 0;
+      // Gegenstueck zu status_set_error() unten: ohne das bliebe die Fehleranzeige
+      // stehen, obwohl die Komponente laengst wieder liest.
+      status_clear_error();
     } else {
       consecutive_failures_++;
       ESP_LOGW(TAG, log_messages::DETECTION_FAILED, consecutive_failures_);
       
       if (consecutive_failures_ > max_consecutive_failures_) {
+        // Hier stand mark_failed(). Das setzt das Poll-Intervall dauerhaft auf
+        // SCHEDULER_DONT_RUN (core/scheduler.h:380-387) -- update() lief danach nie
+        // wieder an. Damit war jede Erholung unerreichbar und die Diagnose-Entities
+        // froren auf ihrem letzten Wert ein, obwohl genau dann jemand zusieht.
+        // status_set_error() meldet denselben Fehler nach aussen (Status-LED, API),
+        // laesst den Poller aber weiterlaufen. Der Aufruf ist selbst idempotent:
+        // set_status_flag_() kehrt frueh zurueck, wenn das Flag schon steht
+        // (component.cpp:294-296), es gibt also keinen Log-Sturm.
         ESP_LOGE(TAG, log_messages::TOO_MANY_FAILURES);
-        mark_failed();
+        status_set_error(LOG_STR("UPS-Protokollerkennung scheitert dauerhaft"));
       }
       return;
     }
@@ -76,6 +87,7 @@ void UpsHidComponent::update() {
     update_sensors();
     consecutive_failures_ = 0;
     last_successful_read_.store(millis(), std::memory_order_relaxed);
+    status_clear_error();
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
