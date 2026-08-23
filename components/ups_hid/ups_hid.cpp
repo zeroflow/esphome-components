@@ -75,7 +75,7 @@ void UpsHidComponent::update() {
   // timing::LOOP_BUDGET_MS. Die Klammer steht bewusst *hinter* den drei publish_*:
   // die veroeffentlichen das Ergebnis des vorigen Durchlaufs, einschliesslich seines
   // Abbruchmerkers, und ihn vorher zu loeschen hiesse, ihn nie zu zeigen.
-  LoopBudget budget(this);
+  LoopBudget budget(this, LoopBudget::Art::LESEZYKLUS);
 
   // Vor der Erholung: gehoeren gemerkter Name und Protokollobjekt ueberhaupt noch zu dem
   // Geraet, das am Bus haengt? Die Antwort steht in der USB-Identitaet, und sie muss vor
@@ -1595,33 +1595,95 @@ static void *aktueller_task() {
 #endif
 }
 
-void UpsHidComponent::loop_budget_begin() {
-  loop_budget_start_ms_.store(millis(), std::memory_order_relaxed);
-  loop_budget_owner_.store(aktueller_task(), std::memory_order_release);
-  // Erst hier loeschen, nicht am Ende des Durchlaufs: publish_usb_state() laeuft am
-  // Anfang des naechsten update() und soll das Ergebnis des *vorigen* Durchlaufs
-  // melden. Ein Merker, der am Ende geloescht wird, waere nie zu sehen.
-  loop_budget_truncated_.store(false, std::memory_order_relaxed);
+int UpsHidComponent::loop_budget_begin(bool lesezyklus) {
+  void *ich = aktueller_task();
+
+  // Schon ein Platz fuer diesen Task? Dann ist das hier eine verschachtelte Klammer.
+  // Sie bekommt ausdruecklich *keinen* eigenen Platz: ein zweiter Start setzte die Uhr
+  // zurueck und verlaengerte damit genau die Frist, die begrenzt werden soll, und ihr
+  // Verlassen raeumte das aeussere Budget ab. Die aeussere Klammer gilt weiter.
+  for (auto &platz : loop_budget_) {
+    if (platz.owner.load(std::memory_order_acquire) == ich) {
+      return -1;
+    }
+  }
+
+  for (size_t i = 0; i < LOOP_BUDGET_SLOTS; i++) {
+    void *frei = nullptr;
+    // compare_exchange und nicht store: zwei Tasks duerfen sich nicht denselben Platz
+    // greifen. Der Verlierer probiert den naechsten.
+    if (!loop_budget_[i].owner.compare_exchange_strong(frei, ich, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+      continue;
+    }
+    // Erst nach dem Belegen beschreiben: vorher koennte ein fremder Leser die Felder
+    // eines Platzes sehen, den er noch fuer frei haelt.
+    loop_budget_[i].start_ms.store(millis(), std::memory_order_relaxed);
+    loop_budget_[i].lesezyklus.store(lesezyklus, std::memory_order_relaxed);
+    if (lesezyklus) {
+      // Erst hier loeschen, nicht am Ende des Durchlaufs: publish_usb_state() laeuft am
+      // Anfang des naechsten update() und soll das Ergebnis des *vorigen* Lesezyklus
+      // melden. Ein Merker, der am Ende geloescht wird, waere nie zu sehen.
+      loop_budget_truncated_.store(false, std::memory_order_relaxed);
+    }
+    return static_cast<int>(i);
+  }
+
+  // Kein Platz frei. Der Durchlauf laeuft ungebudgetiert weiter -- also so, wie vor
+  // diesem Umbau die ganze Firmware lief. Das ist kein guter Zustand, aber ein
+  // ehrlicher; wer hier landet, hat einen dritten armierenden Task hinzugefuegt und
+  // muss LOOP_BUDGET_SLOTS mitziehen.
+  ESP_LOGE(TAG, "Zeitbudget: alle %u Plaetze belegt -- dieser Durchlauf laeuft ohne Frist",
+           static_cast<unsigned>(LOOP_BUDGET_SLOTS));
+  return -1;
 }
 
-void UpsHidComponent::loop_budget_end() {
-  loop_budget_owner_.store(nullptr, std::memory_order_release);
+void UpsHidComponent::loop_budget_end(int platz) {
+  if (platz < 0) {
+    return;  // verschachtelte Klammer oder kein Platz bekommen -- nichts abzuraeumen
+  }
+  loop_budget_[platz].lesezyklus.store(false, std::memory_order_relaxed);
+  loop_budget_[platz].owner.store(nullptr, std::memory_order_release);
+}
+
+// Der Platz des rufenden Tasks, oder nullptr. Ein Task, der nicht armiert hat, faellt
+// hier heraus -- die Begruendung steht bei loop_budget_begin() im Header.
+const UpsHidComponent::LoopBudgetSlot *UpsHidComponent::loop_budget_slot_() const {
+  void *ich = aktueller_task();
+  for (const auto &platz : loop_budget_) {
+    if (platz.owner.load(std::memory_order_acquire) == ich) {
+      return &platz;
+    }
+  }
+  return nullptr;
 }
 
 // Restzeit in Millisekunden, oder UINT32_MAX, wenn fuer den rufenden Task gar kein
-// Budget armiert ist. Ein Task, der das Budget nicht armiert hat, faellt hier heraus --
-// die Begruendung steht bei loop_budget_begin() im Header.
+// Budget armiert ist.
 uint32_t UpsHidComponent::loop_budget_rest_ms_() const {
-  if (loop_budget_owner_.load(std::memory_order_acquire) != aktueller_task()) {
+  const LoopBudgetSlot *platz = loop_budget_slot_();
+  if (platz == nullptr) {
     return UINT32_MAX;
   }
   // Modulo-Subtraktion, damit die Differenz auch ueber den 49-Tage-Umlauf von millis()
   // hinweg stimmt -- dieselbe Rechnung wie in millis_since_last_read().
-  const uint32_t verbraucht = millis() - loop_budget_start_ms_.load(std::memory_order_relaxed);
+  const uint32_t verbraucht = millis() - platz->start_ms.load(std::memory_order_relaxed);
   if (verbraucht >= timing::LOOP_BUDGET_MS) {
     return 0;
   }
   return timing::LOOP_BUDGET_MS - verbraucht;
+}
+
+void UpsHidComponent::note_loop_budget_truncation() {
+  const LoopBudgetSlot *platz = loop_budget_slot_();
+  // Nur der Lesezyklus schreibt den Merker. Ein Knopfdruck, dem das Budget ausgeht,
+  // meldet sich ueber seinen Rueckgabewert; setzte er trunc=1, behauptete die Entity
+  // einen gekuerzten Lesezyklus, den es nie gab -- und loeschte spaeter, beim naechsten
+  // Poll, den echten Merker des vorigen. Ein Diagnosefeld, das von der Bedienung
+  // abhaengt, ist schlimmer als keines.
+  if (platz != nullptr && platz->lesezyklus.load(std::memory_order_relaxed)) {
+    loop_budget_truncated_.store(true, std::memory_order_relaxed);
+  }
 }
 
 bool UpsHidComponent::loop_budget_expired() const { return loop_budget_rest_ms_() == 0; }
@@ -1840,8 +1902,20 @@ bool UpsHidComponent::detect_protocol() {
   if (detect_candidate_->detect()) {
     auto protokoll = std::move(detect_candidate_);
     detect_candidate_.reset();
-    detect_candidate_index_ = 0;
-    return adopt_detected_protocol(std::move(protokoll));
+    if (adopt_detected_protocol(std::move(protokoll))) {
+      detect_candidate_index_ = 0;
+      return true;
+    }
+    // Erkannt, aber initialize() hat abgelehnt. Der Index darf hier *nicht* auf 0
+    // stehenbleiben: der naechste Poll legte denselben Kandidaten wieder an, er
+    // erkennte wieder, und initialize() lehnte wieder ab -- derselbe Kandidat fuer
+    // immer, und die uebrigen kaemen nie an die Reihe. Weiter zum naechsten; ist die
+    // Liste durch, faengt sie oben wieder von vorn an, dann aber nach einem vollen
+    // Durchgang statt sofort.
+    ESP_LOGW(TAG, "Ersterkennung: Kandidat %u erkannt, aber nicht in Betrieb zu nehmen -- naechster",
+             static_cast<unsigned>(detect_candidate_index_ + 1));
+    detect_candidate_index_++;
+    return false;
   }
 
   if (!detect_candidate_->detect_exhausted()) {

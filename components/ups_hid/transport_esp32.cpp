@@ -169,36 +169,49 @@ esp_err_t Esp32UsbTransport::initialize() {
 
     ESP_LOGI(ESP32_USB_TAG, "Initializing ESP32 USB transport");
 
-    // Der Sperrabschnitt umfasst nur noch das, was device_ wirklich anfasst: das
-    // Anmelden des Clients (schreibt device_.client_hdl) und, im Fehlerfall, den Abbau
-    // (release_and_close_device_locked() erwartet die Sperre). Frueher lag der
-    // lock_guard ueber der ganzen Funktion, und darunter lief ueber
+    // Frueher lag ein lock_guard ueber der ganzen Funktion, und darunter lief ueber
     // find_and_open_device() -> open_enumerated_devices() -> handle_new_device() ein
     // zweites Nehmen derselben nicht-rekursiven Sperre. Steht beim Start bereits ein
     // Geraet enumeriert bereit, ist das ein Aufhaenger auf dem Loop-Task und damit eine
     // Watchdog-Panik -- in genau dem Zustand, gegen den diese Firmware gebaut wird.
     //
     // Bewusst kein rekursives Mutex: das haette die Frage verdeckt, welcher Abschnitt
-    // eigentlich geschuetzt gehoert. Die Antwort ist device_, und weder setup_usb_host()
-    // (Tasks anlegen) noch open_enumerated_devices() (nimmt die Sperre selbst) fassen es
-    // an. setup_usb_host() bleibt trotzdem drin: es startet die beiden USB-Tasks, und
-    // ein Ereignis von dort darf nicht in eine halb angemeldete Struktur laufen.
+    // eigentlich geschuetzt gehoert. Die Antwort ist device_. Deshalb steht auch
+    // setup_usb_host() ausserhalb: es installiert den Host-Stack und legt die beiden
+    // USB-Tasks an, fasst device_ aber nicht an. Die Sorge, ein Ereignis aus einem
+    // frisch gestarteten Task koenne in eine halb angemeldete Struktur laufen, traegt
+    // nicht -- usb_client_task() arbeitet erst, wenn device_.client_hdl gesetzt ist,
+    // und wartet sonst in 100-ms-Schritten (siehe dessen else-Zweig); usb_lib_task()
+    // kennt device_ ueberhaupt nicht.
+    esp_err_t ret = setup_usb_host();
+    if (ret != ESP_OK) {
+        set_last_error("Failed to setup USB host: " + std::string(esp_err_to_name(ret)));
+        return ret;
+    }
+
+    // Der Sperrabschnitt umfasst genau das, was device_ schreibt: das Anmelden des
+    // Clients (device_.client_hdl).
     {
         std::lock_guard<std::mutex> lock(device_mutex_);
 
-        esp_err_t ret = setup_usb_host();
-        if (ret != ESP_OK) {
-            set_last_error("Failed to setup USB host: " + std::string(esp_err_to_name(ret)));
-            return ret;
-        }
-
         // Register USB client for device events - connection will be asynchronous
         ret = register_usb_client();
-        if (ret != ESP_OK) {
-            teardown_usb_host();
-            return ret;
-        }
     }
+
+    if (ret != ESP_OK) {
+        // Ausserhalb der Sperre: teardown_usb_host() haelt die USB-Tasks an, und die
+        // koennen im Abbau ihrerseits device_mutex_ nehmen.
+        teardown_usb_host();
+        return ret;
+    }
+
+    // Kurz warten, damit sich der USB-Stack nach der Anmeldung setzt, bevor die schon
+    // enumerierten Geraete abgefragt werden. Der Aufruf stand frueher in
+    // register_usb_client() -- also innerhalb des Sperrabschnitts. Eine Sperre ueber
+    // einer reinen Wartezeit zu halten sperrt den usb_client_task fuer 100 ms aus, ohne
+    // dass irgendetwas geschuetzt waere; die Wartezeit gehoert zum Ablauf, nicht zu
+    // device_.
+    vTaskDelay(pdMS_TO_TICKS(100));
 
     // Vor dem Oeffnen gesetzt: is_connected() verlangt initialized_ && connected_, und
     // connected_ setzt handle_new_device() gleich unten. Andersherum meldete der
@@ -830,13 +843,6 @@ esp_err_t Esp32UsbTransport::register_usb_client() {
     
     ESP_LOGI(ESP32_USB_TAG, "USB client registered (handle=0x%p), waiting for device connection events...",
              device_.client_hdl);
-
-    // Kurz warten, damit sich der USB-Stack setzt, bevor initialize() die schon
-    // enumerierten Geraete abfragt. Der Aufruf von open_enumerated_devices() stand
-    // frueher hier -- er ist nach oben gewandert, weil er device_mutex_ selbst nimmt und
-    // dieser Abschnitt sie gehalten haelt. Die Wartezeit bleibt, wo sie war: sie gehoert
-    // zur Anmeldung, nicht zum Oeffnen.
-    vTaskDelay(pdMS_TO_TICKS(100));
 
     return ESP_OK;
 }

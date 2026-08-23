@@ -1011,7 +1011,32 @@ bool CyberPowerProtocol::beeper_mute() {
 
 bool CyberPowerProtocol::beeper_test() {
   ESP_LOGD(CP_TAG, "Starting CyberPower beeper test sequence");
-  
+
+  // Diese Sequenz haelt 3000 + 500 ms feste Wartezeit -- keine Transfer, sondern
+  // Beobachtungspausen, damit der Zustandswechsel am Geraet ueberhaupt wahrnehmbar
+  // ist. Eine feste Wartezeit ist von keinem Zeitbudget zu kuerzen: sie wartet nicht
+  // auf den Bus, sie ist der Zweck. Auf einem Task unter dem Task-Watchdog (5 s,
+  // PANIC=y) ergaebe die Sequenz zusammen mit den bis zu 2500 ms Transferzeit rund
+  // 6 s am Stueck -- eine Panik, und die ist der eine Neustart, den die
+  // Selbstbegrenzung der Erholungsstufe 4 nicht erreicht.
+  //
+  // Ein armiertes Budget ist genau das Merkmal "dieser Task steht unter dem
+  // Watchdog": armiert wird ausschliesslich auf dem Loop-Task (update(), Knopf,
+  // Number-Entity). Die Abweisung steht deshalb hier und nicht an der Knopfstelle --
+  // so deckt sie jeden kuenftigen Aufrufer mit ab, ohne dass jemand daran denken muss.
+  //
+  // Bewusst *vor* dem ersten Schritt und nicht mittendrin: ein Abbruch nach Schritt 1
+  // liesse den Summer abgeschaltet zurueck, und ein stiller Summer ist eine
+  // Falschmeldung an den Menschen davor. Ueber den NUT-Server (upscmd beeper.test)
+  // laeuft die Sequenz weiter vollstaendig -- dessen Task ist beim Task-Watchdog nicht
+  // angemeldet, dort ist das Warten folgenlos.
+  if (parent_->loop_budget_armed()) {
+    ESP_LOGW(CP_TAG,
+             "Summer-Testsequenz entfaellt: sie braucht 3,5 s feste Wartezeit und liefe hier "
+             "auf dem Loop-Task in den Task-Watchdog. Ueber NUT ausfuehrbar: upscmd beeper.test");
+    return false;
+  }
+
   // First, read current beeper status to restore later
   HidReport current_report;
   if (!read_hid_report(BEEPER_STATUS_REPORT_ID, current_report)) {

@@ -277,7 +277,8 @@ private:
     // endgueltig -- mit Watchdog-Panik als Folge. Der Name sagt jetzt, was die Funktion
     // tut; das Oeffnen ruft initialize() selbst, ausserhalb des Sperrabschnitts.
     //
-    // Erwartet device_mutex_ als gehalten: sie schreibt device_.client_hdl.
+    // Erwartet device_mutex_ als gehalten: sie schreibt device_.client_hdl. Mehr nicht --
+    // die Anlauf-Wartezeit danach steht in initialize(), ausserhalb der Sperre.
     esp_err_t register_usb_client();
     esp_err_t claim_interface();
     esp_err_t find_endpoints();

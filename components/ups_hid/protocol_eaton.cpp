@@ -47,6 +47,7 @@ bool EatonProtocol::detect() {
   // Check device connection status first
   if (!parent_->is_device_connected()) {
     ESP_LOGD(EATON_TAG, "Device not connected, skipping protocol detection");
+    detect_resume_ = 0;
     return false;
   }
 
@@ -76,7 +77,16 @@ bool EatonProtocol::detect() {
 
   while (detect_resume_ < scheiben) {
     if (!parent_->is_device_connected()) {
+      // Der Stand wird abgeraeumt und nicht bloss stehengelassen. Ein Abriss sagt
+      // nichts darueber aus, ob die schon geprobten Report-IDs geschwiegen haben --
+      // ihre Antwort ist mit der Verbindung verlorengegangen, nicht ausgeblieben.
+      // Bliebe detect_resume_ auf dem Zwischenstand, wuerden sie nach der Rueckkehr
+      // desselben Geraets nie wieder gefragt: der Kandidat setzte bei Scheibe n fort,
+      // liefe durch und gaelte als erschoepft. Das ist die Einrast-Krankheit, gegen die
+      // dieser ganze Zyklus gebaut ist -- selbstheilend nach einem Durchgang, aber
+      // genau einen Durchgang zu spaet.
       ESP_LOGD(EATON_TAG, "Device disconnected during protocol detection");
+      detect_resume_ = 0;
       return false;
     }
 
@@ -1216,6 +1226,31 @@ bool EatonProtocol::beeper_mute() {
 
 bool EatonProtocol::beeper_test() {
   ESP_LOGD(EATON_TAG, "Starting Eaton beeper test sequence");
+
+  // Diese Sequenz haelt 3000 + 500 ms feste Wartezeit -- keine Transfer, sondern
+  // Beobachtungspausen, damit der Zustandswechsel am Geraet ueberhaupt wahrnehmbar
+  // ist. Eine feste Wartezeit ist von keinem Zeitbudget zu kuerzen: sie wartet nicht
+  // auf den Bus, sie ist der Zweck. Auf einem Task unter dem Task-Watchdog (5 s,
+  // PANIC=y) ergaebe die Sequenz zusammen mit den bis zu 2500 ms Transferzeit rund
+  // 6 s am Stueck -- eine Panik, und die ist der eine Neustart, den die
+  // Selbstbegrenzung der Erholungsstufe 4 nicht erreicht.
+  //
+  // Ein armiertes Budget ist genau das Merkmal "dieser Task steht unter dem
+  // Watchdog": armiert wird ausschliesslich auf dem Loop-Task (update(), Knopf,
+  // Number-Entity). Die Abweisung steht deshalb hier und nicht an der Knopfstelle --
+  // so deckt sie jeden kuenftigen Aufrufer mit ab, ohne dass jemand daran denken muss.
+  //
+  // Bewusst *vor* dem ersten Schritt und nicht mittendrin: ein Abbruch nach Schritt 1
+  // liesse den Summer abgeschaltet zurueck, und ein stiller Summer ist eine
+  // Falschmeldung an den Menschen davor. Ueber den NUT-Server (upscmd beeper.test)
+  // laeuft die Sequenz weiter vollstaendig -- dessen Task ist beim Task-Watchdog nicht
+  // angemeldet, dort ist das Warten folgenlos.
+  if (parent_->loop_budget_armed()) {
+    ESP_LOGW(EATON_TAG,
+             "Summer-Testsequenz entfaellt: sie braucht 3,5 s feste Wartezeit und liefe hier "
+             "auf dem Loop-Task in den Task-Watchdog. Ueber NUT ausfuehrbar: upscmd beeper.test");
+    return false;
+  }
 
   // First, read current beeper status to restore later
   HidReport current_report;

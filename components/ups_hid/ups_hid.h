@@ -350,17 +350,37 @@ namespace esphome
       std::unique_ptr<UpsProtocolBase> detect_candidate_;
       size_t detect_candidate_index_{0};
 
-      // ---- Zeitbudget des Loop-Tasks (siehe loop_budget_begin() oben) ----
-      // Der Task, der das Budget armiert hat, als FreeRTOS-Handle. nullptr heisst "kein
-      // Budget armiert". Als void* gefuehrt, damit dieser Header keine FreeRTOS-Kopfdatei
-      // braucht; gesetzt und verglichen wird ausschliesslich in ups_hid.cpp.
+      // ---- Zeitbudget des Loop-Tasks (siehe loop_budget_begin() weiter unten) ----
       //
-      // Atomar, weil zwei Tasks daran vorbeikommen: der Loop-Task armiert, der
-      // NUT-Server-Task liest beim Ausfuehren eines INSTCMD.
-      std::atomic<void *> loop_budget_owner_{nullptr};
-      // millis() beim Armieren. Nur gueltig, solange loop_budget_owner_ gesetzt ist.
-      std::atomic<uint32_t> loop_budget_start_ms_{0};
-      // Im letzten Durchlauf wurde etwas wegen des Budgets abgeschnitten.
+      // Ein Platz je armierendem Task, nicht ein einziger fuer alle. Ein einzelner
+      // Platz waere zwischen zwei Tasks geteilt: wer als zweiter armiert,
+      // ueberschriebe den Besitzer, und dem ersten liefe sein Budget lautlos davon --
+      // seine Transfer gingen danach wieder mit protocol_timeout (15 s) hinaus, gegen
+      // ein Watchdogfenster von 5 s. Heute armiert nur der Loop-Task, aber der
+      // NUT-Server-Task ist der offensichtliche naechste Kandidat (sein INSTCMD-Pfad
+      // blockiert unter clients_mutex_), und eine Ablage, die bei der naheliegendsten
+      // Erweiterung das Geraet neu startet, ist eine Falle.
+      //
+      // Der Platz wird per compare_exchange belegt; wer keinen bekommt, laeuft
+      // ungebudgetiert weiter wie vor diesem Umbau -- und sagt es im Log.
+      static constexpr size_t LOOP_BUDGET_SLOTS = 2;
+
+      struct LoopBudgetSlot {
+        // Der Task, der diesen Platz haelt, als FreeRTOS-Handle. nullptr heisst frei.
+        // Als void* gefuehrt, damit dieser Header keine FreeRTOS-Kopfdatei braucht;
+        // gesetzt und verglichen wird ausschliesslich in ups_hid.cpp.
+        std::atomic<void *> owner{nullptr};
+        // millis() beim Armieren. Nur gueltig, solange owner gesetzt ist.
+        std::atomic<uint32_t> start_ms{0};
+        // Gehoert dieser Platz dem Lesezyklus aus update()? Nur dessen Abbruch gehoert
+        // in die Entity usb_state -- ein Knopfdruck beschreibt keinen Lesezyklus.
+        std::atomic<bool> lesezyklus{false};
+      };
+
+      LoopBudgetSlot loop_budget_[LOOP_BUDGET_SLOTS];
+
+      // Im zuletzt abgeschlossenen *Lesezyklus* wurde etwas wegen des Budgets
+      // abgeschnitten.
       std::atomic<bool> loop_budget_truncated_{false};
 
       // Zustand der scheibenweisen Neuerkennung (Stufe 1). Der Kandidat wird ueber
@@ -588,10 +608,13 @@ namespace esphome
       // bleibt stehen, das ist die Historie ueber die gesamte Laufzeit.
       void recovery_reset();
 
+      // Der Platz des *rufenden* Tasks, oder nullptr, wenn er keinen haelt. Eine Quelle
+      // fuer alle Budgetfragen -- mehrere getrennte Suchen waeren die naechste Stelle,
+      // an der eine von ihnen danebenliegt.
+      const LoopBudgetSlot *loop_budget_slot_() const;
+
       // Restzeit des Budgets fuer den *rufenden* Task. UINT32_MAX heisst "fuer diesen
-      // Task ist kein Budget armiert", 0 heisst "aufgebraucht". Eine Quelle fuer
-      // loop_budget_expired() und loop_budget_remaining() -- zwei getrennte Rechnungen
-      // waeren die naechste Stelle, an der eine von beiden danebenliegt.
+      // Task ist kein Budget armiert", 0 heisst "aufgebraucht".
       uint32_t loop_budget_rest_ms_() const;
 
       // Error rate limiting helpers
@@ -625,35 +648,56 @@ namespace esphome
       //
       // Fuer einen Task ohne armiertes Budget wird nichts gekuerzt: er ist beim
       // Task-Watchdog nicht angemeldet, die Frist gilt fuer ihn nicht.
-      void loop_budget_begin();
-      void loop_budget_end();
+      //
+      // Belegt einen Platz fuer den rufenden Task und liefert dessen Nummer zurueck.
+      // -1 heisst "kein eigener Platz belegt" und hat genau zwei Ursachen: der Task hat
+      // schon einen (verschachtelte Klammer -- dann gilt weiter die aeussere Frist, und
+      // die innere darf sie weder verlaengern noch beim Verlassen abraeumen), oder alle
+      // Plaetze sind belegt. loop_budget_end(-1) tut folgerichtig nichts.
+      int loop_budget_begin(bool lesezyklus);
+      void loop_budget_end(int platz);
       // true, sobald die Frist des *rufenden* Tasks abgelaufen ist. Ohne armiertes
       // Budget immer false.
       bool loop_budget_expired() const;
+      // Haelt der rufende Task ueberhaupt ein Budget? Gleichbedeutend mit "dieser Task
+      // steht unter dem Task-Watchdog und darf nicht lange blockieren" -- die Frage,
+      // die eine Geraetesequenz mit fester Wartezeit vor dem ersten Schritt stellen
+      // muss (EatonProtocol::beeper_test() und die beiden gleichartigen).
+      bool loop_budget_armed() const { return loop_budget_slot_() != nullptr; }
       // Die Frist, mit der ein Transfer jetzt noch losgeschickt werden darf:
       // min(wunsch, Restzeit). 0 heisst "gar nicht mehr".
       uint32_t loop_budget_remaining(uint32_t wunsch_ms) const;
-      // Wurde im *zuletzt* abgeschlossenen Durchlauf etwas wegen des Budgets
-      // abgeschnitten? Geloescht von loop_budget_begin(), gelesen von
+      // Wurde im *zuletzt* abgeschlossenen Lesezyklus etwas wegen des Budgets
+      // abgeschnitten? Geloescht beim Armieren des Lesezyklus, gelesen von
       // publish_usb_state() -- das laeuft am Anfang des naechsten update() und meldet
       // damit das Ergebnis des vorigen Durchlaufs.
       bool loop_budget_truncated() const { return loop_budget_truncated_.load(std::memory_order_relaxed); }
-      // Von den Protokollen zu rufen, wenn sie wegen des Budgets abbrechen. Damit steht
-      // der Abbruch auch dann in der Entity, wenn er vor dem ersten Transfer passiert.
-      void note_loop_budget_truncation() { loop_budget_truncated_.store(true, std::memory_order_relaxed); }
+      // Von den Protokollen zu rufen, wenn sie wegen des Budgets abbrechen. Wirkt nur
+      // innerhalb eines Lesezyklus: ein abgeschnittener Knopfdruck meldet sich selbst
+      // ueber seinen Rueckgabewert und hat in einer Entity nichts verloren, die den
+      // Lesezyklus beschreibt.
+      void note_loop_budget_truncation();
 
       // RAII-Klammer um einen Durchlauf. Von Hand gepflegt waere das Armieren genau der
       // Merker, der eines Tages auf einem neu hinzugekommenen Ruecksprung stehenbleibt
       // -- und ein stehengebliebenes Budget kuerzte danach jeden Transfer auf 0.
       class LoopBudget {
        public:
-        explicit LoopBudget(UpsHidComponent *parent) : parent_(parent) { parent_->loop_budget_begin(); }
+        // LESEZYKLUS ist der Poll aus update(); nur er beschreibt den Abbruchmerker der
+        // Entity usb_state. EINZELAKTION ist alles, was von aussen angestossen wird
+        // (Knopf, Number-Entity) -- gleiche Frist, aber keine Aussage ueber den Zustand
+        // des Lesepfads.
+        enum class Art { LESEZYKLUS, EINZELAKTION };
+
+        LoopBudget(UpsHidComponent *parent, Art art)
+            : parent_(parent), platz_(parent->loop_budget_begin(art == Art::LESEZYKLUS)) {}
         LoopBudget(const LoopBudget &) = delete;
         LoopBudget &operator=(const LoopBudget &) = delete;
-        ~LoopBudget() { parent_->loop_budget_end(); }
+        ~LoopBudget() { parent_->loop_budget_end(platz_); }
 
        private:
         UpsHidComponent *parent_;
+        int platz_;
       };
 
       // Transport abstraction methods (accessible by protocol classes)

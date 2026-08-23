@@ -53,7 +53,7 @@ void UpsHidButton::press_action() {
   // --, jeden mit protocol_timeout (konfiguriert 15 s). Ohne diese Klammer waere ein
   // stummes Geraet ein Panik-Neustart per Knopfdruck, und der geht an der
   // Selbstbegrenzung der Erholungsstufe 4 vorbei.
-  UpsHidComponent::LoopBudget budget(parent_);
+  UpsHidComponent::LoopBudget budget(parent_, UpsHidComponent::LoopBudget::Art::EINZELAKTION);
 
   bool success = false;
 
