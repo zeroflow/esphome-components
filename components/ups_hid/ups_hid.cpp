@@ -672,14 +672,19 @@ void UpsHidComponent::maybe_start_port_power_cycle() {
   // usb_client_task haengt also mitten in einem USB-Aufruf. Dann nimmt er auch nie
   // wieder einen Auftrag an, und ohne diesen Ausloeser kaeme die Leiter still zum
   // Stehen.
-  const bool by_stuck = transport_->reopen_result() == ReopenResult::PENDING;
+  // Bezeichner bewusst nicht "by_stuck" -- der Name ist mit der Entkopplung in
+  // maybe_start_reboot() frei geworden, dort aber fuer einen anderen Sachverhalt
+  // (Stufe 3 haengt im Transport fest, nicht Stufe 2). Zwei verschiedene Sachverhalte
+  // unter demselben Bezeichner in derselben Datei waeren gerade die Verwechslungsgefahr,
+  // gegen die die Entkopplung antritt.
+  const bool by_stage2_stuck = transport_->reopen_result() == ReopenResult::PENDING;
 
   // Ausloeser 4: Stufe 2 hat ihre Anlaeufe verbraucht und ist von sich aus in den
   // Backoff getreten.
   const uint8_t stage2 = static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE);
   const bool by_stage2 = recovery_[stage2].attempts >= RECOVERY_POLICY[stage2].max_attempts;
 
-  if (!by_age && !by_blocked && !by_stuck && !by_stage2) {
+  if (!by_age && !by_blocked && !by_stage2_stuck && !by_stage2) {
     return;
   }
 
@@ -716,7 +721,7 @@ void UpsHidComponent::maybe_start_port_power_cycle() {
                 "Transport meldet %s, ausgeloest durch %s)",
            transport_->device_count(), transport_->is_connected() ? "verbunden" : "getrennt",
            by_blocked ? "haengenden Transfer"
-                      : (by_stuck ? "verkeilte Stufe 2" : (by_stage2 ? "Stufe 2" : "Alter")));
+                      : (by_stage2_stuck ? "verkeilte Stufe 2" : (by_stage2 ? "Stufe 2" : "Alter")));
 }
 
 bool UpsHidComponent::poll_port_power_cycle() {
@@ -932,6 +937,45 @@ void UpsHidComponent::build_recovery_evidence(const char *ausloeser, char *out, 
            ups_data_fresh() ? 1 : 0);
 }
 
+#if UPS_HID_ENABLE_PORT_POWER_CYCLE
+// Liefert den Ausloesertext, wenn Stufe 3 einen Neustart beantragt, sonst nullptr.
+// Buendelt die drei fruehen Ausloeser -- eigener Fehlausgang, festsitzender Transport,
+// verbrauchte Anlaeufe -- an einer Stelle, die nur existiert, wenn Stufe 3 ueberhaupt
+// gebaut ist (siehe UPS_HID_ENABLE_PORT_POWER_CYCLE).
+const char *UpsHidComponent::stage3_reboot_request() const {
+  // Stufe 3 ist gefahren und hat den Bus nicht zurueckgebracht; sie loest den Neustart
+  // nicht mehr selbst aus, sondern beantragt ihn hier -- siehe die Begruendung in
+  // poll_port_power_cycle().
+  const bool antrag_gestellt = reboot_requested_;
+  if (antrag_gestellt) {
+    return reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg";
+  }
+
+  // Stufe 3 sitzt im Transport fest. Ist der usb_lib_task wirklich tot, bleibt
+  // port_power_result() fuer immer PENDING (transport_esp32.cpp,
+  // abandon_port_power_cycle()), und der Transport lehnt ab jetzt jeden weiteren
+  // Auftrag ab -- Stufe 3 ist bis zum Neustart nicht mehr beauftragbar. Das ist bewusst
+  // so gebaut: ein Auftrag darf nicht an dem Task vorbei quittiert werden, der ihn faehrt.
+  // Der Ausweg ist deshalb diese Stufe und nicht eine weitere Frist in Stufe 3 -- die
+  // stiesse einen Port-Zyklus an, den kein Task mehr faehrt.
+  const bool transport_verkeilt =
+      transport_ && transport_->port_power_result() == PortPowerResult::PENDING;
+  if (transport_verkeilt) {
+    return "Stufe 3 sitzt im Transport fest";
+  }
+
+  // Stufe 3 hat ihre Anlaeufe verbraucht und ist von sich aus in den Backoff getreten.
+  const uint8_t stage3 = static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE);
+  const bool anlaeufe_verbraucht =
+      recovery_[stage3].attempts >= RECOVERY_POLICY[stage3].max_attempts;
+  if (anlaeufe_verbraucht) {
+    return "Stufe 3 ohne Erfolg";
+  }
+
+  return nullptr;
+}
+#endif
+
 void UpsHidComponent::maybe_start_reboot() {
   // Eigener Schalter, seit der Entkopplung unabhaengig von Stufe 3 (siehe
   // set_stage4_auto_reboot()). Er sagt nichts mehr ueber Stufe 3 aus -- die ist auf
@@ -947,47 +991,33 @@ void UpsHidComponent::maybe_start_reboot() {
     return;
   }
 
-  // Ausloeser 1: Stufe 3 ist gefahren und hat den Bus nicht zurueckgebracht. Sie loest den
-  // Neustart nicht mehr selbst aus, sondern beantragt ihn hier -- siehe die Begruendung
-  // in poll_port_power_cycle(). Uebergangszustand dieser Aufgabe: reboot_requested_ ist
-  // seit dem Guard oben nur noch gebaut, wenn UPS_HID_ENABLE_PORT_POWER_CYCLE gesetzt
-  // ist; ohne Guard bleibt dieser Ausloeser also immer aus. Aufgabe 2 loest ihn zusammen
-  // mit by_stuck und by_stage3_done vollstaendig durch stage3_reboot_request() ab.
-#if UPS_HID_ENABLE_PORT_POWER_CYCLE
-  const bool by_stage3 = reboot_requested_;
-#else
-  const bool by_stage3 = false;
-#endif
+  // Ausloeser 1: Stufe 2 (Geraet schliessen und neu oeffnen) ist erschoepft (D-04).
+  // Sie startet nach STAGE2_TRIGGER_INTERVALS = 9 Intervallen -- bei update_interval:
+  // 10s rund 90 s --, der zweite Anlauf folgt nach ihrem eigenen cooldown_ms von
+  // ebenfalls 90 s, also nach insgesamt rund 180 s. Stufe 4 laeuft damit nach rund 3
+  // bis 4 Minuten ohne Lesezyklus an, nicht erst nach 30. Der Core Value stellt einen
+  // kurzen Aussetzer ueber einen Haenger; was eine Neustartschleife verhindert, ist das
+  // RebootBudget im NVS weiter unten, nicht eine lange Wartefrist.
+  const uint8_t stage2 = static_cast<uint8_t>(RecoveryStage::REOPEN_DEVICE);
+  const bool by_stage2_exhausted =
+      recovery_[stage2].attempts >= RECOVERY_POLICY[stage2].max_attempts;
 
-  // Ausloeser 2: 30 min ohne einen erfolgreichen Lesezyklus. In Wanduhrzeit gerechnet,
-  // weil die Frist einen Neustart begruendet; die Zyklenzahl steht daneben, weil ein
-  // "Alter" nicht existiert, solange seit dem Booten noch nie gelesen wurde -- dann zaehlt
-  // die Laufzeit selbst.
+  // Ausloeser 2: 30 min ohne einen erfolgreichen Lesezyklus. Faengt den Fall ab, in dem
+  // Stufe 2 gar nicht erst anlaeuft. In Wanduhrzeit gerechnet, weil die Frist einen
+  // Neustart begruendet; die Zyklenzahl steht daneben, weil ein "Alter" nicht existiert,
+  // solange seit dem Booten noch nie gelesen wurde -- dann zaehlt die Laufzeit selbst.
   const uint32_t age_ms = millis_since_last_read();
   const uint32_t ohne_read_ms = (age_ms == UINT32_MAX) ? millis() : age_ms;
   const bool by_age = cycles_since_read_ >= recovery::STAGE4_TRIGGER_INTERVALS &&
                       ohne_read_ms >= recovery::STAGE4_TRIGGER_MS;
 
-  // Ausloeser 3: Stufe 3 sitzt im Transport fest. Ist der usb_lib_task wirklich tot,
-  // bleibt port_power_result() fuer immer PENDING (transport_esp32.cpp,
-  // abandon_port_power_cycle()), und der Transport lehnt ab jetzt jeden weiteren Auftrag
-  // ab -- Stufe 3 ist bis zum Neustart nicht mehr beauftragbar. Das ist bewusst so
-  // gebaut: ein Auftrag darf nicht an dem Task vorbei quittiert werden, der ihn faehrt.
-  // Der Ausweg ist deshalb diese Stufe und nicht eine weitere Frist in Stufe 3 -- die
-  // stiesse einen Port-Zyklus an, den kein Task mehr faehrt.
-  //
-  // Dass recovery_stage_ dabei NONE ist, hat die Pruefung oben bereits sichergestellt:
-  // die Notbremse in poll_port_power_cycle() hat die Buchfuehrung laengst freigegeben,
-  // waehrend der Transport den Auftrag weiter haelt. Genau diese Kombination ist der
-  // Zustand "festgefahren" und von aussen eindeutig erkennbar.
-  const bool by_stuck = transport_ && transport_->port_power_result() == PortPowerResult::PENDING;
+  // Optionaler Antrag aus Stufe 3, falls ueberhaupt gebaut (M1: auf dieser Hardware nie
+  // der Fall). stage3_reboot_request() liefert den Ausloesertext oder nullptr; ohne den
+  // Guard liefert der #else-Rumpf in ups_hid.h immer nullptr, Stufe 4 wartet also nie
+  // auf einen Antrag, den es gar nicht geben kann.
+  const char *stage3_grund = stage3_reboot_request();
 
-  // Ausloeser 4: Stufe 3 hat ihre Anlaeufe verbraucht und ist von sich aus in den Backoff
-  // getreten.
-  const uint8_t stage3 = static_cast<uint8_t>(RecoveryStage::PORT_POWER_CYCLE);
-  const bool by_stage3_done = recovery_[stage3].attempts >= RECOVERY_POLICY[stage3].max_attempts;
-
-  if (!by_stage3 && !by_age && !by_stuck && !by_stage3_done) {
+  if (stage3_grund == nullptr && !by_stage2_exhausted && !by_age) {
     return;
   }
 
@@ -1002,14 +1032,9 @@ void UpsHidComponent::maybe_start_reboot() {
   }
 
   const char *ausloeser =
-      by_stage3
-#if UPS_HID_ENABLE_PORT_POWER_CYCLE
-          ? (reboot_request_reason_ != nullptr ? reboot_request_reason_ : "Stufe 3 ohne Erfolg")
-#else
-          ? "Stufe 3 ohne Erfolg"  // unerreichbar: by_stage3 ist ohne den Guard immer false
-#endif
-          : (by_stuck ? "Stufe 3 sitzt im Transport fest"
-                      : (by_stage3_done ? "Stufe 3 ohne Erfolg" : "30 min ohne Lesezyklus"));
+      stage3_grund != nullptr
+          ? stage3_grund
+          : (by_stage2_exhausted ? "Stufe 2 erschoepft, kein Lesezyklus" : "30 min ohne Lesezyklus");
 
   // ---- Sperre 1: ein echtes LB darf nicht verlorengehen ----
   //
@@ -1028,7 +1053,14 @@ void UpsHidComponent::maybe_start_reboot() {
   // sondern ihr Ergebnis: sind die Daten veraltet, meldet der NUT-Server ueber dieselbe
   // Alterspruefung ohnehin DATA-STALE und traegt gar kein LB mehr nach aussen -- es kann
   // also keines verlorengehen. Die Pruefung wird in dem Augenblick tragend, in dem jemand
-  // eine Ausloeseschwelle senkt.
+  // eine Ausloeseschwelle senkt. Mit dem neuen, deutlich frueheren Ausloeser
+  // (by_stage2_exhausted, rund 3-4 min statt 30) rueckt der Zweig mit frischen Daten
+  // naeher an die Praxis -- die Pruefung ist also nicht mehr nur vorsorglich.
+  //
+  // Abweichungsvermerk: RECOV-05 in .planning/REQUIREMENTS.md verlangt woertlich eine
+  // Sperre auch bei reinem Batteriebetrieb; D-07 in 01-CONTEXT.md setzt bewusst nur
+  // diese LB-Sperre. D-07 ist massgeblich, die Wortlautkorrektur in REQUIREMENTS.md
+  // wird beim Phasenuebergang nachgezogen.
   if (ups_data_fresh() && is_low_battery()) {
     const char *grund = "die USV meldet gerade LB, auf dem angeschlossenen Rechner laeuft "
                         "wahrscheinlich ein Shutdown";

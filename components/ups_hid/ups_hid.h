@@ -564,6 +564,17 @@ namespace esphome
 
       // Holt das Ergebnis eines laufenden Zyklus ab. false heisst "laeuft noch".
       bool poll_port_power_cycle();
+
+      // Liefert den Ausloesertext, wenn Stufe 3 einen Neustart beantragt (eigener
+      // Fehlausgang, festsitzender Transport, verbrauchte Anlaeufe), sonst nullptr.
+      // maybe_start_reboot() ruft dies unbedingt auf und behandelt einen Antrag als
+      // eigenen Stufe-4-Ausloeser neben by_stage2_exhausted und by_age.
+      const char *stage3_reboot_request() const;
+#else
+      // Ohne den Guard existiert Stufe 3 nicht -- also auch kein Antrag. Der
+      // Inline-Rumpf haelt maybe_start_reboot() unabhaengig vom Guard-Zustand
+      // uebersetzbar, ohne dass dort selbst ein #if stehen muesste.
+      const char *stage3_reboot_request() const { return nullptr; }
 #endif
 
       // Erholungsstufe 4: der letzte Ausweg, ein Geraeteneustart. Prueft die Ausloeser,
