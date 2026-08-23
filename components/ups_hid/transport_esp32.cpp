@@ -3,6 +3,8 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 
+#include <atomic>
+
 #ifdef USE_ESP32
 
 namespace esphome {
@@ -14,6 +16,52 @@ static const char *const ESP32_USB_TAG = "ups_hid.esp32_usb";
 #ifndef USB_CLASS_HID
 #define USB_CLASS_HID 0x03
 #endif
+
+// Kontext eines synchron gefahrenen Control-Transfers.
+//
+// Frueher lag dieser Kontext als lokale Struktur auf dem Stack des Aufrufers und
+// der Transfer wurde am Funktionsende bedingungslos freigegeben. Lief der
+// xSemaphoreTake() in den Timeout, war der Transfer aber noch beim Host-Stack
+// eingereiht: antwortete das Geraet verspaetet -- oder spuelte der Stack die
+// Warteschlange beim Abziehen des Geraets -- lief der Completion-Callback auf
+// dem usb_client_task, schrieb in einen laengst verlassenen Stackframe und gab
+// ein bereits geloeschtes Semaphor.
+//
+// Deshalb liegt der Kontext jetzt auf dem Heap und gehoert zwei Parteien: dem
+// wartenden Aufrufer und dem Callback. Wer zuletzt loslaesst, raeumt auf. Nach
+// einem Timeout gibt der Aufrufer nur seine Referenz zurueck; Semaphor,
+// Transfer und Kontext bleiben gueltig, bis der Callback tatsaechlich gelaufen
+// ist.
+struct ControlTransferCtx {
+    SemaphoreHandle_t sem{nullptr};
+    usb_transfer_t *transfer{nullptr};
+    esp_err_t result{ESP_ERR_TIMEOUT};
+    size_t actual_bytes{0};
+    std::atomic<int> refs{2};  // Aufrufer + Callback
+};
+
+static void release_control_transfer_ctx(ControlTransferCtx *ctx) {
+    if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+    if (ctx->sem) {
+        vSemaphoreDelete(ctx->sem);
+    }
+    if (ctx->transfer) {
+        usb_host_transfer_free(ctx->transfer);
+    }
+    delete ctx;
+}
+
+// Gemeinsamer Completion-Callback. Das Freigeben des Transfers aus seinem
+// eigenen Callback heraus ist von der USB-Host-Library ausdruecklich erlaubt.
+static void control_transfer_done(usb_transfer_t *t) {
+    auto *c = static_cast<ControlTransferCtx *>(t->context);
+    c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
+    c->actual_bytes = t->actual_num_bytes;
+    xSemaphoreGive(c->sem);
+    release_control_transfer_ctx(c);
+}
 
 Esp32UsbTransport::Esp32UsbTransport() {
     memset(&device_, 0, sizeof(device_));
@@ -162,27 +210,20 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         return ESP_ERR_NO_MEM;
     }
     
-    // Simple context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-        size_t actual_bytes;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT, 0};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        c->actual_bytes = t->actual_num_bytes;
-        xSemaphoreGive(c->sem);
-    };
+    // Kontext des Transfers, geteilt mit dem Completion-Callback.
+    auto *ctx = new ControlTransferCtx();
+    ctx->sem = done_sem;
+    ctx->transfer = transfer;
+
+    transfer->context = ctx;
+    transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
-            ret = ctx.result;
-            if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
-                size_t data_received = ctx.actual_bytes - sizeof(usb_setup_packet_t);
+            ret = ctx->result;
+            if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {
+                size_t data_received = ctx->actual_bytes - sizeof(usb_setup_packet_t);
                 size_t copy_len = std::min(data_received, *data_len);
                 memcpy(data, transfer->data_buffer + sizeof(usb_setup_packet_t), copy_len);
                 *data_len = copy_len;
@@ -196,13 +237,18 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         } else {
             ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT timeout");
             ret = ESP_ERR_TIMEOUT;
+            // Der Transfer bleibt eingereiht. Nicht auf data_buffer zugreifen und
+            // nichts freigeben -- das erledigt der Callback ueber den Refcount.
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID GET_REPORT: %s", esp_err_to_name(ret));
+        // Nicht eingereiht -> kein Callback -> dessen Referenz hier aufloesen.
+        release_control_transfer_ctx(ctx);
     }
     
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
+    // Nur die eigene Referenz zurueckgeben. Nach einem Timeout haelt der noch
+    // ausstehende Callback die zweite und raeumt selbst auf, wenn er laeuft.
+    release_control_transfer_ctx(ctx);
     return ret;
 }
 
@@ -262,23 +308,18 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
         return ESP_ERR_NO_MEM;
     }
     
-    // Simple context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        xSemaphoreGive(c->sem);
-    };
+    // Kontext des Transfers, geteilt mit dem Completion-Callback.
+    auto *ctx = new ControlTransferCtx();
+    ctx->sem = done_sem;
+    ctx->transfer = transfer;
+
+    transfer->context = ctx;
+    transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
-            ret = ctx.result;
+            ret = ctx->result;
             if (ret == ESP_OK) {
                 ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT success");
             } else {
@@ -287,13 +328,18 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
         } else {
             ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT timeout");
             ret = ESP_ERR_TIMEOUT;
+            // Der Transfer bleibt eingereiht. Nicht auf data_buffer zugreifen und
+            // nichts freigeben -- das erledigt der Callback ueber den Refcount.
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID SET_REPORT: %s", esp_err_to_name(ret));
+        // Nicht eingereiht -> kein Callback -> dessen Referenz hier aufloesen.
+        release_control_transfer_ctx(ctx);
     }
     
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
+    // Nur die eigene Referenz zurueckgeben. Nach einem Timeout haelt der noch
+    // ausstehende Callback die zweite und raeumt selbst auf, wenn er laeuft.
+    release_control_transfer_ctx(ctx);
     return ret;
 }
 
@@ -350,29 +396,22 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
         return ESP_ERR_NO_MEM;
     }
     
-    // Context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-        size_t actual_bytes;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT, 0};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        c->actual_bytes = t->actual_num_bytes;
-        xSemaphoreGive(c->sem);
-    };
+    // Kontext des Transfers, geteilt mit dem Completion-Callback.
+    auto *ctx = new ControlTransferCtx();
+    ctx->sem = done_sem;
+    ctx->transfer = transfer;
+
+    transfer->context = ctx;
+    transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
-            ret = ctx.result;
-            if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
+            ret = ctx->result;
+            if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {
                 // Parse the USB string descriptor
                 uint8_t *desc_data = transfer->data_buffer + sizeof(usb_setup_packet_t);
-                size_t desc_len = ctx.actual_bytes - sizeof(usb_setup_packet_t);
+                size_t desc_len = ctx->actual_bytes - sizeof(usb_setup_packet_t);
                 
                 if (desc_len >= 2) {
                     uint8_t bLength = desc_data[0];        // Total length of descriptor
@@ -417,13 +456,18 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
         } else {
             ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request timeout");
             ret = ESP_ERR_TIMEOUT;
+            // Der Transfer bleibt eingereiht. Nicht auf data_buffer zugreifen und
+            // nichts freigeben -- das erledigt der Callback ueber den Refcount.
         }
     } else {
         ESP_LOGW(ESP32_USB_TAG, "Failed to submit string descriptor request: %s", esp_err_to_name(ret));
+        // Nicht eingereiht -> kein Callback -> dessen Referenz hier aufloesen.
+        release_control_transfer_ctx(ctx);
     }
     
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
+    // Nur die eigene Referenz zurueckgeben. Nach einem Timeout haelt der noch
+    // ausstehende Callback die zweite und raeumt selbst auf, wenn er laeuft.
+    release_control_transfer_ctx(ctx);
     return ret;
 }
 
