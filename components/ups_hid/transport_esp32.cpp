@@ -44,6 +44,10 @@ struct ControlTransferCtx {
     usb_transfer_status_t status{USB_TRANSFER_STATUS_TIMED_OUT};
     size_t actual_bytes{0};
     std::atomic<int> refs{2};  // Aufrufer + Callback
+    // Zaehler der eingereihten Control-Transfers im Transport. Der Callback ist eine
+    // freie Funktion und kommt sonst nicht an das Objekt heran. Der Zeiger wird vor
+    // dem Submit gesetzt, weil der Callback unmittelbar danach laufen kann.
+    std::atomic<int> *inflight_counter{nullptr};
 };
 
 // Bildet den rohen Transferstatus auf einen sprechenden Fehlercode ab. Frueher
@@ -85,6 +89,9 @@ static void control_transfer_done(usb_transfer_t *t) {
     c->status = t->status;
     c->result = control_transfer_status_to_err(t->status);
     c->actual_bytes = t->actual_num_bytes;
+    if (c->inflight_counter) {
+        c->inflight_counter->fetch_sub(1, std::memory_order_acq_rel);
+    }
     xSemaphoreGive(c->sem);
     release_control_transfer_ctx(c);
 }
@@ -259,12 +266,14 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     auto *ctx = new ControlTransferCtx();
     ctx->sem = done_sem;
     ctx->transfer = transfer;
+    ctx->inflight_counter = &inflight_control_;
 
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        inflight_control_.fetch_add(1, std::memory_order_acq_rel);
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {
@@ -373,12 +382,14 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     auto *ctx = new ControlTransferCtx();
     ctx->sem = done_sem;
     ctx->transfer = transfer;
+    ctx->inflight_counter = &inflight_control_;
 
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        inflight_control_.fetch_add(1, std::memory_order_acq_rel);
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK) {
@@ -471,12 +482,14 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     auto *ctx = new ControlTransferCtx();
     ctx->sem = done_sem;
     ctx->transfer = transfer;
+    ctx->inflight_counter = &inflight_control_;
 
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
     ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
+        inflight_control_.fetch_add(1, std::memory_order_acq_rel);
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
             ret = ctx->result;
             if (ret == ESP_OK && ctx->actual_bytes > sizeof(usb_setup_packet_t)) {

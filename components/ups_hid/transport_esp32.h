@@ -48,6 +48,12 @@ public:
     
     std::string get_last_error() const override;
     std::string get_connection_reason() const override;
+    
+    // Anzahl der beim Host-Stack eingereihten, noch nicht abgeschlossenen
+    // Control-Transfers. Ein usb_host_device_close() mit eingereihtem EP0-Transfer
+    // laeuft sicher in assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058) -- der
+    // Zaehler ist die Vorbedingung fuer jedes Schliessen im Erholungspfad.
+    int inflight_control() const { return inflight_control_.load(std::memory_order_acquire); }
 
 private:
     // USB device structure
@@ -80,6 +86,10 @@ private:
     // der Erholungszyklus laeuft aber ueber mehrere Durchlaeufe und braucht es
     // spaeter. Wird hier nur gesetzt -- gelesen und zurueckgesetzt wird es dort.
     std::atomic<bool> all_free_seen_{false};
+    
+    // Buchfuehrung ueber eingereihte Control-Transfers. Hochgezaehlt nach
+    // erfolgreichem Submit, heruntergezaehlt im Completion-Callback.
+    std::atomic<int> inflight_control_{0};
     
     // Error handling
     mutable std::mutex error_mutex_;
