@@ -141,10 +141,16 @@ bool EatonProtocol::read_data(UpsData &data) {
   //
   // status_ok ist das Erfolgskriterium des Lesezyklus und haengt an genau einem
   // Report: 0x01 (PRESENT_STATUS_REPORT_ID). Nur er liefert ACPresent und Discharging,
-  // und nur daraus entstehen OL und OB; ueber BelowRemainingCapacityLimit und
-  // ShutdownImminent entsteht dort auch LB. Fehlt er, hat die Komponente ueber den
-  // Netzzustand schlicht keine Information -- is_online() und is_on_battery() waeren
-  // beide false, und was der NUT-Server daraus meldet, waere erfunden.
+  // und nur er setzt aus ACPresent die input_voltage.
+  //
+  // Fehlt er, hat die Komponente ueber den Netzzustand keine Information -- aber sie
+  // schweigt darueber nicht, sondern luegt: input_voltage bleibt NAN,
+  // PowerData::input_voltage_valid() liefert false, und daraus wird is_online() ==
+  // false und is_on_battery() == *true* (ups_hid.cpp, is_online()/is_on_battery()).
+  // get_ups_status() meldete also OB -- einen Stromausfall, den niemand gemessen hat.
+  // Dazu kann is_low() aus battery.level (0x06) und battery.charge_low (0x08) allein
+  // kippen (data_battery.h:39-42), ganz ohne 0x01; aus dem erfundenen OB wuerde dann
+  // ein erfundenes "OB LB", und darauf faehrt ein upsmon den Rechner herunter.
   //
   // Frueher genuegte ein einziger beliebiger Report, damit der ganze Zyklus als Erfolg
   // galt. Damit galt ein fast leerer Datensatz als frisch, last_successful_read_ wurde
@@ -308,6 +314,15 @@ bool EatonProtocol::read_data(UpsData &data) {
     data.device.model.clear();
   }
 
+  // Restrisiko dieser Wahl, damit es niemand versehentlich zurueckdreht: schweigt
+  // ausgerechnet 0x01, waehrend 0x06 und 0x08 eine echte Tiefentladung melden, wird
+  // diese Evidenz mitverworfen -- der Zyklus gilt als gescheitert, und der NUT-Server
+  // meldet DATA-STALE statt LB. Der Trade-off ist bewusst so herum gewaehlt: ein
+  // stummes 0x01 erzeugt sonst bei *jedem* Poll ein erfundenes OB (siehe oben), waehrend
+  // der hier verlorene Fall ein stummes 0x01 bei gleichzeitig echtem Tiefstand
+  // voraussetzt. DATA-STALE laesst den upsmon anhalten und Alarm schlagen; ein
+  // erfundenes OB LB laesst ihn herunterfahren. Von beiden Fehlern ist der erste der
+  // harmlosere.
   return status_ok;
 }
 
