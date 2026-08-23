@@ -89,6 +89,25 @@ private:
     std::atomic<int> *counter_;
 };
 
+// Setzt eine Flagge beim Betreten und loescht sie auf *jedem* Ausgang.
+//
+// Von Hand gepflegt waere sie genau der Merker, der eines Tages auf einem neu
+// hinzugekommenen Ruecksprung stehenbleibt -- und ein Merker, der stehenbleibt, ist die
+// Fehlerklasse, an der diese Firmware zweimal im Feld gestorben ist. Deshalb gibt es
+// keinen Pfad, auf dem man ihn vergessen kann.
+class ScopedFlag {
+public:
+    explicit ScopedFlag(std::atomic<bool> &flag) : flag_(flag) {
+        flag_.store(true, std::memory_order_release);
+    }
+    ScopedFlag(const ScopedFlag &) = delete;
+    ScopedFlag &operator=(const ScopedFlag &) = delete;
+    ~ScopedFlag() { flag_.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> &flag_;
+};
+
 // Bildet den rohen Transferstatus auf einen sprechenden Fehlercode ab. Frueher
 // wurde jeder Status ausser COMPLETED pauschal zu ESP_FAIL eingeebnet.
 static esp_err_t control_transfer_status_to_err(usb_transfer_status_t status) {
@@ -937,9 +956,9 @@ void Esp32UsbTransport::usb_client_event_callback(const usb_host_client_event_ms
     }
 }
 
-void Esp32UsbTransport::release_and_close_device_locked(bool release_interface) {
+esp_err_t Esp32UsbTransport::release_and_close_device_locked(bool release_interface) {
     if (!device_.dev_hdl) {
-        return;
+        return ESP_OK;  // nichts offen ist kein Fehler
     }
 
     // Die Reihenfolge ist Pflicht und nicht Geschmackssache: usb_host_device_close()
@@ -959,11 +978,35 @@ void Esp32UsbTransport::release_and_close_device_locked(bool release_interface) 
     // Beide Rueckgaben werden geprueft und geloggt: dass sie frueher verworfen wurden,
     // hat den fehlenden Release in handle_new_device() so lange verdeckt.
     esp_err_t close_ret = usb_host_device_close(device_.client_hdl, device_.dev_hdl);
-    if (close_ret != ESP_OK) {
-        ESP_LOGW(ESP32_USB_TAG, "Geraet schliessen gescheitert: %s", esp_err_to_name(close_ret));
+
+    // Das Handle wird nur weggeworfen, wenn es wirklich niemandem mehr gehoert.
+    //
+    // Frueher wurde es bedingungslos genullt. Scheitert der Close mit
+    // ESP_ERR_INVALID_STATE -- weil noch ein Interface dieses Clients an dem Geraet
+    // haengt (usb_host.c:1030-1041) --, bleibt das Geraet beim Client geoeffnet,
+    // waehrend wir die einzige Moeglichkeit wegwerfen, es je wieder zu schliessen. Jedes
+    // spaetere usb_host_device_open() auf dieselbe Adresse scheitert danach dauerhaft
+    // (usb_host.c:1002-1006). Solange wir das Handle behalten, kann ein spaeterer Anlauf
+    // -- etwa der naechste der Erholungsstufe 2 -- den Close nachholen.
+    //
+    // ESP_ERR_NOT_FOUND ist der Gegenfall und muss ausgenommen bleiben: der Client hat
+    // dieses Geraet gar nicht geoeffnet, es gibt nichts festzuhalten. Behielten wir das
+    // Handle auch dann, saehe handle_new_device() das Geraet fuer immer als "schon
+    // verbunden" an und koennte es nie wieder oeffnen -- derselbe eingerastete Zustand,
+    // nur von der anderen Seite.
+    if (close_ret == ESP_OK || close_ret == ESP_ERR_NOT_FOUND) {
+        if (close_ret != ESP_OK) {
+            ESP_LOGW(ESP32_USB_TAG, "Geraet war beim Client gar nicht offen: %s",
+                     esp_err_to_name(close_ret));
+        }
+        device_.dev_hdl = nullptr;
+    } else {
+        ESP_LOGE(ESP32_USB_TAG, "Geraet schliessen gescheitert: %s -- Handle wird behalten, "
+                                "damit ein spaeterer Anlauf es noch schliessen kann",
+                 esp_err_to_name(close_ret));
     }
 
-    device_.dev_hdl = nullptr;
+    return close_ret;
 }
 
 esp_err_t Esp32UsbTransport::open_enumerated_devices() {
@@ -984,7 +1027,13 @@ esp_err_t Esp32UsbTransport::open_enumerated_devices() {
     }
 
     ESP_LOGI(ESP32_USB_TAG, "Found %d existing USB devices:", num_dev);
-    for (int i = 0; i < num_dev; i++) {
+
+    // Abbruch nach dem ersten Treffer. Ohne ihn laeuft handle_new_device() auch fuer
+    // jedes weitere Geraet am Bus an, sieht dort device_.dev_hdl gesetzt und
+    // ueberschreibt den Verbindungsgrund mit ALREADY_CONNECTED -- der Grundtext meldete
+    // dann eine Ablehnung, obwohl das richtige Geraet gerade erfolgreich geoeffnet
+    // wurde. Genau dieser Text ist im Ausfall die einzige Auskunft, die es gibt.
+    for (int i = 0; i < num_dev && !connected_.load(); i++) {
         ESP_LOGI(ESP32_USB_TAG, "  Attempting to handle existing device at address %d", dev_addr_list[i]);
         handle_new_device(dev_addr_list[i]);
     }
@@ -1135,21 +1184,59 @@ bool Esp32UsbTransport::request_device_reopen() {
     return true;
 }
 
+void Esp32UsbTransport::abandon_device_reopen() {
+    if (reopen_result_.load(std::memory_order_acquire) != ReopenResult::PENDING) {
+        return;
+    }
+
+    // Arbeitet der usb_client_task gerade wirklich daran, bleibt der Auftrag stehen: er
+    // haengt dann in einem USB-Aufruf und meldet gleich selbst ein Ergebnis. Es von
+    // aussen zu ueberschreiben hiesse, dem Task ins Wort zu fallen -- und ein spaeter
+    // eintreffendes echtes Ergebnis wuerde einen inzwischen neu gestellten Auftrag
+    // ueberschreiben.
+    if (reopen_busy_.load(std::memory_order_acquire)) {
+        ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 2 laeuft noch am Geraet -- Auftrag bleibt stehen");
+        return;
+    }
+
+    // Sonst hat den Auftrag niemand angenommen. Ohne diesen Ausgang bliebe die Flagge
+    // fuer immer stehen, jeder weitere Auftrag wuerde abgelehnt, und die naechste Stufe
+    // bekaeme nie das Signal, dass diese hier fertig ist.
+    ESP_LOGE(ESP32_USB_TAG, "Erholungsstufe 2 aufgegeben: der usb_client_task hat den Auftrag "
+                            "nicht angenommen");
+    reopen_result_.store(ReopenResult::FAILED, std::memory_order_release);
+}
+
 void Esp32UsbTransport::service_reopen_request() {
     if (reopen_result_.load(std::memory_order_acquire) != ReopenResult::PENDING) {
         return;
     }
 
+    // Ab hier arbeitet dieser Task an dem Auftrag. Die Flagge haelt
+    // abandon_device_reopen() davon ab, ihm ins Wort zu fallen, und faellt beim
+    // Verlassen der Funktion von selbst wieder -- auf jedem der fuenf Ruecksprungwege.
+    ScopedFlag busy(reopen_busy_);
+
     bool device_was_open = false;
+    bool device_still_open = false;
     {
         std::lock_guard<std::mutex> lock(device_mutex_);
 
-        // Die Vorbedingung wird hier geprueft und nicht beim Ausloesen: nur in diesem
-        // Sperrabschnitt gilt sie noch, wenn zwei Zeilen weiter geschlossen wird. Ein
-        // Aufrufer von hid_get_report() erhoeht den Zaehler, *bevor* er device_.dev_hdl
-        // unter derselben Sperre kopiert (ControlTransferReservation). Wer die Sperre
-        // haelt und 0 liest, weiss damit: niemand haelt eine Kopie des Handles, und wer
-        // gleich eine holt, findet nullptr vor.
+        // Die Vorbedingung wird hier geprueft und nicht beim Ausloesen. Zwischen dieser
+        // Zeile und dem eigentlichen usb_host_device_close() liegt allerdings noch das
+        // usb_host_interface_release(), das seinerseits vTaskDelay(10) einlegen kann
+        // (usb_host.c:1483-1494) -- "unmittelbar davor" ist die Pruefung also nicht, und
+        // darauf beruht die Sicherheit auch nicht. Sie beruht auf dem Sperrabschnitt:
+        //
+        // Ein Aufrufer von hid_get_report() erhoeht den Zaehler, *bevor* er
+        // device_.dev_hdl unter derselben Sperre kopiert (ControlTransferReservation).
+        // Wer die Sperre haelt und 0 liest, weiss damit, dass niemand eine Kopie des
+        // Handles haelt. Der Zaehler kann waehrend des Sperrabschnitts durchaus auf 1
+        // steigen -- die Reservierung liegt vor der Sperre --, aber jener Aufrufer
+        // blockiert dann an der Sperre und findet danach nullptr vor. Ein *Submit* kann
+        // in diesem Fenster also nicht stattfinden, und nur ein Submit erhoeht das
+        // num_ctrl_xfers_inflight des Stacks. Die Null gilt fuer den ganzen
+        // Sperrabschnitt, nicht bloss fuer diese Zeile.
         //
         // Ohne diese Zusage ist ein Close mit eingereihtem EP0-Transfer kein Risiko,
         // sondern eine Gewissheit: usbh_dev_close() prueft beim Uebergang auf
@@ -1176,14 +1263,32 @@ void Esp32UsbTransport::service_reopen_request() {
             return;
         }
 
+        // Unbedingt, nicht nur wenn gerade ein Handle offen war: der Erfolg der Stufe
+        // wird unten an connected_ abgelesen, und dieser Wert soll dann von *dieser*
+        // Stufe stammen und nicht von einer fremden Invariante. Ohne offenes Handle
+        // steht er ohnehin schon auf false; steht er es nicht, war er falsch.
+        connected_.store(false);
+
         device_was_open = device_.dev_hdl != nullptr;
         if (device_was_open) {
-            // Vor dem Schliessen, nicht danach: ab hier darf niemand mehr annehmen, es
-            // gebe eine benutzbare Verbindung.
-            connected_.store(false);
             release_and_close_device_locked();
-            device_.address = 0;
+            // Der Helfer behaelt das Handle, wenn der Close gescheitert ist -- dann ist
+            // das Geraet beim Client noch offen und ein usb_host_device_open() darauf
+            // koennte nur ESP_ERR_INVALID_STATE liefern.
+            device_still_open = device_.dev_hdl != nullptr;
+            if (!device_still_open) {
+                device_.address = 0;
+            }
         }
+    }
+
+    if (device_still_open) {
+        // Kein Neu-Oeffnen auf ein Geraet, das noch offen ist. Der naechste Anlauf der
+        // Stufe holt den Close nach; das Handle ist dafuer absichtlich stehengeblieben.
+        ESP_LOGE(ESP32_USB_TAG, "Erholungsstufe 2 ohne Erfolg: Geraet liess sich nicht "
+                                "schliessen, Neu-Oeffnen entfaellt");
+        reopen_result_.store(ReopenResult::FAILED, std::memory_order_release);
+        return;
     }
 
     if (device_was_open) {

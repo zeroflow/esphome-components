@@ -58,6 +58,7 @@ public:
 
     bool request_device_reopen() override;
     ReopenResult reopen_result() const override { return reopen_result_.load(std::memory_order_acquire); }
+    void abandon_device_reopen() override;
 
 private:
     // USB device structure
@@ -114,6 +115,11 @@ private:
     // Completion-Callback, und bei verkeiltem Bus kommt der nie -- ohne Frist bliebe
     // die Stufe fuer immer haengen und mit ihr die ganze Erholungsleiter.
     std::atomic<TickType_t> reopen_requested_tick_{0};
+    // Steht, solange service_reopen_request() wirklich am Geraet arbeitet. Nur dann
+    // darf abandon_device_reopen() den Auftrag *nicht* fuer verloren erklaeren -- das
+    // Ergebnis des Tasks, der gerade schliesst und oeffnet, ist naeher an der Wahrheit
+    // als jede Vermutung von aussen.
+    std::atomic<bool> reopen_busy_{false};
 
     // Error handling
     mutable std::mutex error_mutex_;
@@ -142,7 +148,7 @@ private:
     // Erwartet device_mutex_ als gehalten -- sie schuetzt device_.dev_hdl gegen die
     // Transferpfade, die sich das Handle unter derselben Sperre kopieren.
     // release_interface == false ist fuer den Fall, dass der Claim gar nicht stand.
-    void release_and_close_device_locked(bool release_interface = true);
+    esp_err_t release_and_close_device_locked(bool release_interface = true);
 
     // Die am Bus enumerierten Geraete auflisten und handle_new_device() uebergeben.
     // Zweite Haelfte der Erholungsstufe 2 und zugleich das, was beim Start einmal

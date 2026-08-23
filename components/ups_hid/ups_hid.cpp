@@ -19,6 +19,7 @@
 #ifdef USE_ESP32
 #include "esp_heap_caps.h"
 #endif
+#include <algorithm>
 #include <functional>
 #include <cmath>
 #include <cstdint>
@@ -291,10 +292,76 @@ void UpsHidComponent::discard_protocol_on_device_change() {
   device_identity_known_ = true;
 }
 
+void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *grund) {
+  // Der eine Ausgang fuer jede Stufe, die nicht mehr weiterkommt. Jede Stufe raeumt hier
+  // ihren eigenen Zustand ab; ein zweiter Aufraeumpfad je Stufe waere genau der, den
+  // beim naechsten Umbau jemand vergisst.
+  switch (stage) {
+    case RecoveryStage::REDETECT_PROTOCOL:
+      // Der halb gepruefte Kandidat gehoert zu einem Durchgang, der nicht zu Ende gefuehrt
+      // wird. active_protocol_ bleibt leer -- der naechste Durchgang faengt von vorn an.
+      redetect_protocol_.reset();
+      redetect_slice_ = 0;
+      break;
+
+    case RecoveryStage::REOPEN_DEVICE:
+      // Den Auftrag beim Transport ausdruecklich zurueckziehen, sonst bliebe
+      // reopen_result() fuer immer PENDING und jeder weitere Auftrag wuerde abgelehnt.
+      if (transport_ != nullptr) {
+        transport_->abandon_device_reopen();
+      }
+      // Ein abgebrochener Durchlauf beweist nichts ueber einen haengenden Transfer. Bliebe
+      // der Merker stehen, uebersprunge Stufe 3 die billigere Stufe 2 auf Dauer.
+      reopen_blocked_inflight_ = false;
+      break;
+
+    default:
+      break;
+  }
+
+  ESP_LOGW(TAG, "Erholung Stufe %u abgebrochen: %s", static_cast<unsigned>(stage), grund);
+  recovery_stage_end(stage);
+}
+
+void UpsHidComponent::supervise_recovery_stage() {
+  const RecoveryStage stage = recovery_stage_;
+  if (stage == RecoveryStage::NONE) {
+    return;
+  }
+
+  // Stufenspezifisch: kann die laufende Stufe ueberhaupt noch vorankommen?
+  //
+  // Stufe 1 arbeitet in Scheiben, und ihre Scheiben liegen in update() *hinter* dem
+  // Ruecksprung "Transport meldet getrennt". Faellt die Verbindung mitten im Durchgang
+  // weg, wird nie wieder eine Scheibe gefahren: recovery_stage_ bliebe auf 1 stehen, und
+  // maybe_start_device_reopen() lehnte jeden Anlauf ab, weil eine Stufe laeuft. Die
+  // billigste Stufe der Leiter wuerde dauerhaft die naechste blockieren -- und zwar
+  // ausgerechnet in dem Zustand, fuer den die naechste gebaut ist.
+  if (stage == RecoveryStage::REDETECT_PROTOCOL && (!transport_ || !transport_->is_connected())) {
+    abandon_recovery_stage(stage, "Transport meldet getrennt, es kommt keine Scheibe mehr");
+    return;
+  }
+
+  // Der Deckel darueber, unabhaengig von jedem Grund, an den jemand gedacht hat. Er muss
+  // den laengsten regulaeren Durchlauf ueberdauern -- Stufe 1 sind acht Scheiben zu je
+  // einem Poll --, deshalb zusaetzlich gegen das tatsaechliche Poll-Intervall gerechnet.
+  const uint8_t idx = static_cast<uint8_t>(stage);
+  const uint32_t running_ms = millis() - recovery_[idx].last_attempt_ms;
+  const uint32_t limit_ms = std::max(recovery::STAGE_RUNTIME_LIMIT_MS, 16 * get_update_interval());
+  if (running_ms > limit_ms) {
+    abandon_recovery_stage(stage, "Zeitdeckel ueberschritten, die Stufe kommt nicht zum Ende");
+  }
+}
+
 bool UpsHidComponent::evaluate_recovery() {
   // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() erreicht -- das
   // ist der ganze Zweck dieser Funktion, siehe die Begruendung an der Aufrufstelle.
   //
+  // Zuerst und bedingungslos die Aufsicht: eine Stufe, die haengt, muss beendet werden,
+  // bevor irgendetwas anderes entschieden wird. Sie steht vor der Abkuerzung darunter,
+  // damit sie auch dann laeuft, wenn gerade wieder gelesen wird.
+  supervise_recovery_stage();
+
   // Billige gemeinsame Vorbedingung: gab es gerade eben noch einen erfolgreichen Read,
   // ist nichts zu erholen. cycles_since_read_ ist unmittelbar vorher erhoeht worden,
   // steht hier also auf 1, solange alles laeuft.
@@ -378,11 +445,22 @@ void UpsHidComponent::maybe_start_device_reopen() {
 
 bool UpsHidComponent::poll_device_reopen() {
   if (!transport_) {
-    recovery_stage_end(RecoveryStage::REOPEN_DEVICE);
+    abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "kein Transport mehr");
     return true;
   }
 
-  switch (transport_->reopen_result()) {
+  const ReopenResult result = transport_->reopen_result();
+
+  // Eine einzige Zuweisung statt eines Merkers, der in jedem Zweig einzeln gepflegt
+  // werden muesste. Genau so ein Zweig war es, der den Merker bisher nur bei SUCCESS
+  // loeschte: nach einem einmaligen BLOCKED_INFLIGHT stand er fuer immer, und Stufe 3
+  // uebersprunge die billigere Stufe 2 auf Dauer. Der Merker beschreibt ausschliesslich
+  // das Ergebnis, das gerade abgeholt wird -- er kann gar nicht veralten.
+  if (result != ReopenResult::PENDING) {
+    reopen_blocked_inflight_ = (result == ReopenResult::BLOCKED_INFLIGHT);
+  }
+
+  switch (result) {
     case ReopenResult::PENDING: {
       // Laeuft noch. Der usb_client_task wartet auf inflight_control() == 0 und gibt
       // spaetestens nach recovery::STAGE2_INFLIGHT_WAIT_MS selbst auf.
@@ -400,9 +478,14 @@ bool UpsHidComponent::poll_device_reopen() {
         return false;
       }
       ESP_LOGE(TAG, "Erholung Stufe 2 antwortet seit %u ms nicht -- der usb_client_task "
-                    "arbeitet den Auftrag nicht ab; Stufe wird abgebrochen",
+                    "arbeitet den Auftrag nicht ab",
                static_cast<unsigned>(running_ms));
-      break;
+      // Ueber den gemeinsamen Ausgang, nicht ueber recovery_stage_end() allein: nur er
+      // zieht auch den Auftrag beim Transport zurueck. Ohne das bliebe reopen_result()
+      // fuer immer PENDING, jeder weitere Auftrag wuerde abgelehnt, und Stufe 3 bekaeme
+      // nie das Signal, dass diese Stufe fertig ist.
+      abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "der usb_client_task antwortet nicht");
+      return true;
     }
 
     case ReopenResult::SUCCESS:
@@ -410,7 +493,6 @@ bool UpsHidComponent::poll_device_reopen() {
       // Ausfall ist behoben". Das entscheidet erst der naechste Lesezyklus, und nur der
       // ruft recovery_reset(). Die Anlaeufe der Stufe bleiben so lange stehen.
       ESP_LOGI(TAG, "Erholung Stufe 2: Geraet neu geoeffnet, der naechste Poll liest wieder");
-      reopen_blocked_inflight_ = false;
       break;
 
     case ReopenResult::BLOCKED_INFLIGHT:
@@ -419,7 +501,6 @@ bool UpsHidComponent::poll_device_reopen() {
       // Absturz. Loskommen kann man davon nur ueber den Port-Power-Zyklus.
       ESP_LOGW(TAG, "Erholung Stufe 2 kommt nicht zum Zug: ein Control-Transfer haengt "
                     "dauerhaft -- das loest erst Stufe 3");
-      reopen_blocked_inflight_ = true;
       break;
 
     default:

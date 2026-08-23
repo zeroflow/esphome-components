@@ -97,6 +97,17 @@ public:
 
     // Ergebnis des zuletzt gestellten Auftrags. PENDING, solange er laeuft.
     virtual ReopenResult reopen_result() const = 0;
+
+    // Einen Auftrag aufgeben, den niemand mehr abarbeitet. Ohne diesen Weg bliebe
+    // reopen_result() fuer immer PENDING: jeder weitere Auftrag wuerde abgelehnt, und
+    // die naechste Stufe bekaeme nie das Signal, dass diese hier fertig ist. Jeder
+    // Merker, der gesetzt wird, braucht einen Pfad, der ihn wieder loescht -- auch
+    // wenn alles schiefgeht.
+    //
+    // Arbeitet der zustaendige Task gerade wirklich an dem Auftrag, bleibt der Aufruf
+    // wirkungslos: sein Ergebnis ist naeher an der Wahrheit als jede Vermutung von
+    // aussen, und es kommt ohnehin.
+    virtual void abandon_device_reopen() = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

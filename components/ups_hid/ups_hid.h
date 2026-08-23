@@ -386,6 +386,18 @@ namespace esphome
       // Liefert erst dann true, wenn active_protocol_ wieder steht.
       bool redetect_protocol_slice();
 
+      // Aufsicht ueber die gerade laufende Stufe, vor allem anderen. Eine Stufe, deren
+      // Vorbedingung mitten im Lauf entfaellt, wird hier beendet statt haengenzubleiben:
+      // ein steckengebliebenes recovery_stage_ sperrt jede hoehere Stufe fuer immer, und
+      // damit waere ausgerechnet die billigste Stufe der Leiter deren Grabstein.
+      void supervise_recovery_stage();
+
+      // Gemeinsamer Ausgang fuer jede Stufe, die nicht mehr weiterkommt: raeumt den
+      // stufeneigenen Zustand ab, loggt den Grund und meldet den Durchlauf als beendet.
+      // Jeder Merker, den eine Stufe setzt, wird genau hier wieder geloescht -- ein
+      // zweiter Aufraeumpfad je Stufe waere der naechste, den jemand vergisst.
+      void abandon_recovery_stage(RecoveryStage stage, const char *grund);
+
       // Erholungsstufe 2: prueft die Ausloeser und beauftragt den Transport, das Geraet
       // zu schliessen und neu zu oeffnen. Hier laeuft kein einziger usb_host_*-Aufruf --
       // die Arbeit macht der usb_client_task, dieser Aufruf setzt nur die Flagge.

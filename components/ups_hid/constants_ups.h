@@ -51,6 +51,16 @@ namespace recovery {
     // inflight_control_ ausschliesslich vom Completion-Callback, und genau der bleibt
     // bei einem haengenden EP0-Transfer aus.
     static constexpr uint32_t STAGE2_INFLIGHT_WAIT_MS = 20000;
+
+    // Letzter Rueckfall der Stufenaufsicht: so lange darf eine Stufe hoechstens laufen,
+    // bevor sie unabhaengig von jedem stufenspezifischen Grund abgebrochen wird.
+    //
+    // Er ist bewusst grosszuegig, weil er nicht die erste Verteidigung ist, sondern die
+    // letzte: die stufenspezifischen Pruefungen greifen in Sekunden, dieser Deckel faengt
+    // nur ab, woran niemand gedacht hat. Er muss den laengsten regulaeren Durchlauf
+    // ueberdauern -- Stufe 1 sind acht Scheiben zu je einem Poll --, deshalb rechnet der
+    // Aufrufer zusaetzlich gegen das tatsaechliche update_interval.
+    static constexpr uint32_t STAGE_RUNTIME_LIMIT_MS = 600000;
 }
 
 // ==================== Protocol Limits ====================

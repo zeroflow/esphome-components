@@ -51,6 +51,7 @@ public:
     // Komponente melden, ein Ausfall sei behoben, den es nie gab.
     bool request_device_reopen() override { return false; }
     ReopenResult reopen_result() const override { return ReopenResult::UNSUPPORTED; }
+    void abandon_device_reopen() override {}
 
 private:
     bool connected_{false};
