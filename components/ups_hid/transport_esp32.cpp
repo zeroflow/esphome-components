@@ -138,7 +138,26 @@ uint16_t Esp32UsbTransport::get_product_id() const {
 esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_id, 
                                            uint8_t* data, size_t* data_len, 
                                            uint32_t timeout_ms) {
-    if (!device_.dev_hdl) {
+    // Der usb_client_task setzt device_.dev_hdl unter device_mutex_ auf nullptr und
+    // schliesst das Geraet (handle_device_gone()). Ungesperrt gelesen koennte dieser
+    // Pfad ein halb abgeraeumtes Geraet einreichen. Deshalb einmal am Anfang eine
+    // Kopie ziehen und danach nur noch mit ihr arbeiten. Die Sperre darf nicht ueber
+    // den xSemaphoreTake() gehalten werden -- das wuerde den usb_client_task fuer die
+    // Dauer des Transfers aussperren und genau die Verklemmung erzeugen, die
+    // handle_device_gone() heute vermeidet.
+    usb_device_handle_t dev_hdl;
+    usb_host_client_handle_t client_hdl;
+    uint8_t interface_num;
+    uint16_t vendor_id;
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        dev_hdl = device_.dev_hdl;
+        client_hdl = device_.client_hdl;
+        interface_num = device_.interface_num;
+        vendor_id = device_.vendor_id;
+    }
+    
+    if (!dev_hdl) {
         ESP_LOGE(ESP32_USB_TAG, "HID GET_REPORT: No device handle");
         return ESP_ERR_INVALID_ARG;
     }
@@ -152,7 +171,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     // watchdog and the device reboots (upstream issue #6, crash right after
     // "HID GET_REPORT: type=0x01, id=0x30"). Refuse those reports outright.
     // Scoped to the Eaton vendor ID so other vendors keep probing them.
-    if (device_.vendor_id == usb::VENDOR_ID_EATON) {
+    if (vendor_id == usb::VENDOR_ID_EATON) {
         switch (report_id) {
             case 0x16:
             case 0x30:
@@ -179,7 +198,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
                                  USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     const uint8_t bRequest = 0x01; // HID GET_REPORT
     const uint16_t wValue = (report_type << 8) | report_id;
-    const uint16_t wIndex = device_.interface_num;
+    const uint16_t wIndex = interface_num;
     const uint16_t wLength = expected_len;
     
     usb_transfer_t *transfer = nullptr;
@@ -191,7 +210,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     }
     
     // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
+    transfer->device_handle = dev_hdl;
     transfer->bEndpointAddress = 0;
     transfer->num_bytes = transfer_size;
     transfer->timeout_ms = timeout_ms;
@@ -219,7 +238,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
+    ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
@@ -256,7 +275,18 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
 esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_id,
                                            const uint8_t* data, size_t data_len,
                                            uint32_t timeout_ms) {
-    if (!device_.dev_hdl) {
+    // Kopie der Handles unter Sperre -- Begruendung siehe hid_get_report().
+    usb_device_handle_t dev_hdl;
+    usb_host_client_handle_t client_hdl;
+    uint8_t interface_num;
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        dev_hdl = device_.dev_hdl;
+        client_hdl = device_.client_hdl;
+        interface_num = device_.interface_num;
+    }
+    
+    if (!dev_hdl) {
         ESP_LOGE(ESP32_USB_TAG, "HID SET_REPORT: No device handle");
         return ESP_ERR_INVALID_ARG;
     }
@@ -274,7 +304,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
                                  USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     const uint8_t bRequest = 0x09; // HID SET_REPORT
     const uint16_t wValue = (report_type << 8) | report_id;
-    const uint16_t wIndex = device_.interface_num;
+    const uint16_t wIndex = interface_num;
     const uint16_t wLength = data_len;
     
     usb_transfer_t *transfer = nullptr;
@@ -286,7 +316,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     }
     
     // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
+    transfer->device_handle = dev_hdl;
     transfer->bEndpointAddress = 0;
     transfer->num_bytes = transfer_size;
     transfer->timeout_ms = timeout_ms;
@@ -317,7 +347,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
+    ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
             ret = ctx->result;
@@ -348,7 +378,16 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
                                                  std::string& result) {
     result.clear();
     
-    if (!device_.dev_hdl) {
+    // Kopie der Handles unter Sperre -- Begruendung siehe hid_get_report().
+    usb_device_handle_t dev_hdl;
+    usb_host_client_handle_t client_hdl;
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        dev_hdl = device_.dev_hdl;
+        client_hdl = device_.client_hdl;
+    }
+    
+    if (!dev_hdl) {
         set_last_error("USB device not ready");
         return ESP_ERR_INVALID_STATE;
     }
@@ -377,7 +416,7 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     }
     
     // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
+    transfer->device_handle = dev_hdl;
     transfer->bEndpointAddress = 0; // Control endpoint
     transfer->num_bytes = transfer_size;
     transfer->timeout_ms = timing::USB_CONTROL_TRANSFER_TIMEOUT_MS;
@@ -405,7 +444,7 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     transfer->context = ctx;
     transfer->callback = control_transfer_done;
     
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
+    ret = usb_host_transfer_submit_control(client_hdl, transfer);
     if (ret == ESP_OK) {
         if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
             ret = ctx->result;
