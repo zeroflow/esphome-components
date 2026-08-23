@@ -18,6 +18,13 @@ struct BatteryData {
   float charge_warning{NAN};           // Warning battery threshold (%)
   float runtime_low{NAN};              // Low runtime threshold (minutes)
   
+  // Vom Geraet selbst gemeldete Unterspannungs-/Abschaltwarnung
+  // (BelowRemainingCapacityLimit, ShutdownImminent). Bewusst getrennt von
+  // charge_low: ein Flag der USV darf die eingestellte Abschaltschwelle nicht
+  // ueberschreiben, sonst kippt is_low() genau dann auf false, wenn das Geraet
+  // warnt.
+  bool low_battery_flag{false};
+
   // Battery status information
   std::string status{};                // Battery status text
   std::string type{};                  // Battery chemistry type
@@ -29,6 +36,9 @@ struct BatteryData {
   }
   
   bool is_low() const {
+    if (low_battery_flag) {
+      return true;
+    }
     return !std::isnan(level) && !std::isnan(charge_low) && level <= charge_low;
   }
   

@@ -465,8 +465,15 @@ void EatonProtocol::parse_present_status_report(const HidReport &report, UpsData
   }
 
   // Handle battery issues
+  // charge_low bleibt stehen: das ist die vom Geraet gemeldete Abschaltschwelle
+  // aus Report 0x08 (parse_battery_capacity_report), die als battery.charge.low
+  // nach NUT exportiert und ueber die Number-Entity auch geschrieben wird.
+  // Frueher wurde sie hier mit LOW_THRESHOLD_PERCENT (10 %) ueberschrieben --
+  // bei einer Geraeteschwelle von 20 % wurde aus "20 <= 20" dann "20 <= 10",
+  // und der NUT-Status meldete OB ohne LB, obwohl die USV die Warnung gesetzt
+  // hatte. Das Flag wird darum getrennt gefuehrt.
   if (below_capacity || shutdown_imminent) {
-    data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT;  // Indicate low battery threshold
+    data.battery.low_battery_flag = true;
     if (shutdown_imminent) {
       data.battery.status += battery_status::SHUTDOWN_IMMINENT_SUFFIX;
     }
