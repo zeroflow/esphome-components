@@ -260,10 +260,30 @@ namespace esphome
       // lassen: create_for_vendor() probiert nach den Vendor-Protokollen die
       // Fallback-Liste, und der einzige Eintrag darin ist Generic HID -- das laeuft auf
       // Eaton-Geraeten in den Task-Watchdog, weil einzelne Report-IDs nie antworten
-      // (eaton-ellipse-eco.yaml:60-66). Solange das Feld leer ist, hat es noch nie eine
-      // erfolgreiche Erkennung gegeben; dann ist die Factory richtig, denn dann ist gar
-      // nicht bekannt, was am Bus haengt.
+      // (eaton-ellipse-eco.yaml:66-67). Gesetzt wird der Name erst nach einem
+      // vollstaendigen Lesezyklus -- eine blosse Erkennung beweist nur, dass ein Report
+      // geantwortet hat. Ein leeres Feld heisst damit ausschliesslich "seit dem
+      // Systemstart hat noch kein Lesezyklus geklappt". Es heisst ausdruecklich *nicht*
+      // "die Factory darf wieder suchen": ueber einen Verbindungsabriss hinweg bleibt der
+      // Name stehen, geleert wird er nur beim Geraetewechsel
+      // (discard_protocol_on_device_change()), und die Factory ist im Betrieb ohnehin
+      // ueber initial_detect_done_ gesperrt.
       std::string last_good_protocol_name_;
+
+      // USB-Identitaet des Geraets, fuer das last_good_protocol_name_ und
+      // active_protocol_ gelten. Sie ist das einzige belastbare Merkmal fuer einen
+      // Geraetetausch; der Verbindungsabriss selbst ist keins, denn nach ihm kommt in
+      // aller Regel dasselbe Geraet wieder. Gepflegt in
+      // discard_protocol_on_device_change().
+      uint16_t known_vendor_id_{0};
+      uint16_t known_product_id_{0};
+      bool device_identity_known_{false};
+
+      // Hat die Factory seit dem Systemstart schon einmal ein Protokoll gefunden? Danach
+      // ist der Factory-Zweig in update() gesperrt: er kostet ueber
+      // EatonProtocol::detect() bis zu 120 s auf dem Loop-Task und gehoert damit
+      // ausschliesslich in den Erststart, nie in einen laufenden Ausfall.
+      bool initial_detect_done_{false};
 
       // Zustand der scheibenweisen Neuerkennung (Stufe 1). Der Kandidat wird ueber
       // mehrere update()-Aufrufe hinweg gehalten und erst nach einer erfolgreichen
@@ -331,6 +351,11 @@ namespace esphome
       bool has_active_timers() const;
       void set_fast_polling_mode(bool enable);
       
+      // Verwirft gemerkten Namen und Protokollobjekt, wenn die USB-Identitaet (VID/PID)
+      // nicht mehr die ist, fuer die sie gelten. Nur ein solcher Wechsel ist ein
+      // Geraetetausch -- ein blosser Verbindungsabriss ist keiner.
+      void discard_protocol_on_device_change();
+
       // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() gerufen,
       // damit kein Zweig die Ausloeser der Stufen verdecken kann. Die Tasks 5 bis 7
       // haengen ihre Stufen hier an, nicht an einem einzelnen Zweig.

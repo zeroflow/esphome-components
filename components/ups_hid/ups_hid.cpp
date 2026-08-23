@@ -59,6 +59,14 @@ void UpsHidComponent::update() {
   // sonst waere ausgerechnet der stille Dauerausfall der einzige, der nicht zaehlt.
   cycles_since_read_++;
 
+  // Vor der Erholung: gehoeren gemerkter Name und Protokollobjekt ueberhaupt noch zu dem
+  // Geraet, das am Bus haengt? Die Antwort steht in der USB-Identitaet, und sie muss vor
+  // evaluate_recovery() feststehen -- sonst liefe Stufe 1 mit dem Namen des alten Geraets
+  // an und verbrauchte einen Anlauf ihrer Sperrfrist fuer ein Protokoll, das ohnehin
+  // gleich verworfen wird. Meldet der Transport kein Geraet, kehrt die Pruefung sofort
+  // zurueck.
+  discard_protocol_on_device_change();
+
   // Die Ausloeserpruefung der Erholung steht hier: vor jeder Verzweigung und vor jedem
   // Ruecksprung. Frueher stand sie im Lese-Fehlerzweig, und genau der wird im Ausfall
   // unerreichbar -- sobald Stufe 1 active_protocol_ verwirft, nimmt update() den
@@ -70,21 +78,19 @@ void UpsHidComponent::update() {
   evaluate_recovery();
 
   if (!transport_ || !transport_->is_connected()) {
-    // Der gemerkte Protokollname gilt fuer das Geraet, das gerade weg ist. Nach einem
-    // Geraetetausch oder einer Neu-Enumeration -- genau das loest der Port-Zyklus der
-    // Stufe 3 aus -- kann danach etwas anderes am Bus haengen, und der Name wuerde das
-    // falsche Protokoll festnageln. Also leeren: dann sucht die Factory beim naechsten
-    // Mal wieder, statt blind das alte Protokoll zu unterstellen.
+    // Gemerkter Name und Protokollobjekt bleiben hier bewusst stehen. Der Name wurde an
+    // dieser Stelle einmal geleert, damit nach einem Geraetetausch nicht das falsche
+    // Protokoll festgenagelt wird. Der Zweck ist richtig, die Stelle war es nicht: ein
+    // leerer Name laesst einen laufenden Ausfall fuer update() wie einen Erststart
+    // aussehen und macht damit den Factory-Zweig im Betrieb erreichbar. Der geht ueber
+    // EatonProtocol::detect() -- vier Report-IDs x zwei Versuche x protocol_timeout
+    // (konfiguriert 15 s) = bis zu 120 s Blockade auf dem Loop-Task, gegen ein
+    // Watchdogfenster von 5 s mit Panik.
     //
-    // Das Protokollobjekt selbst bleibt vorerst stehen. Es hier mitzuverwerfen wuerde
-    // jeden kurzen Verbindungswackler mit einer vollen, blockierenden
-    // Factory-Erkennung beantworten; verworfen wird es erst nach einem bestaetigten
-    // Ausfall, in maybe_start_protocol_redetect().
-    if (!last_good_protocol_name_.empty()) {
-      ESP_LOGD(TAG, "Verbindung verloren -- gemerktes Protokoll '%s' verworfen",
-               last_good_protocol_name_.c_str());
-      last_good_protocol_name_.clear();
-    }
+    // Ein Abriss ist ausserdem gar kein Beleg dafuer, dass danach etwas anderes am Bus
+    // haengt -- das belegt erst die Identitaet nach der Neu-Enumeration. Genau die prueft
+    // discard_protocol_on_device_change() weiter oben, und nur dort werden Name und
+    // Protokollobjekt verworfen.
 
     // Device not connected yet - normal during startup or after disconnection
     ESP_LOGD(TAG, "%s (%s)", log_messages::WAITING_FOR_DEVICE,
@@ -113,6 +119,28 @@ void UpsHidComponent::update() {
       return;
     }
 
+    // Harte Sperre des Factory-Zweigs, sobald die Factory seit dem Systemstart einmal
+    // gefuendig war. "Kein Protokollobjekt und kein bewaehrter Name" ist danach kein
+    // Erststart mehr, sondern ein laufender Ausfall -- und der darf hier nicht in
+    // detect_protocol() laufen: create_for_vendor() ruft EatonProtocol::detect() (vier
+    // Report-IDs x zwei Versuche x protocol_timeout 15 s = bis zu 120 s) und probiert
+    // danach den Generic-HID-Fallback, der auf Eaton-Geraeten ohnehin in den
+    // Task-Watchdog laeuft (eaton-ellipse-eco.yaml:66-67). Beides auf dem Loop-Task,
+    // gegen 5 s mit Panik. Die Sperre ist die zweite Haelfte des Fixes: die erste haelt
+    // den gemerkten Namen ueber einen Abriss hinweg, diese hier faengt auch den Rest.
+    //
+    // Hierher fuehrt danach nur noch der Geraetewechsel aus
+    // discard_protocol_on_device_change(). Fuer das neue Geraet holt die Ersterkennung
+    // der Neustart der Stufe 4 (Task 7) nach -- der laeuft sie aus einem frischen Boot
+    // heraus, wo sie hingehoert. Bis dahin steht kein Protokoll bereit, und der
+    // NUT-Server meldet ueber die Alterspruefung aus Task 1 DATA-STALE. Das ist die
+    // richtige Aussage: ueber ein unbekanntes Geraet ist nichts bekannt.
+    if (initial_detect_done_) {
+      ESP_LOGD(TAG, "Kein bewaehrtes Protokoll gemerkt -- die Factory bleibt im Betrieb "
+                    "gesperrt, die Erholungsstufen uebernehmen");
+      return;
+    }
+
     // Erststart: es ist nicht bekannt, was am Bus haengt, also darf die Factory
     // suchen. Nur hier ist der Generic-HID-Fallback ueberhaupt erreichbar -- und nur
     // hier ist er richtig.
@@ -121,6 +149,10 @@ void UpsHidComponent::update() {
       note_detect_failure();
       return;
     }
+
+    // Ab jetzt ist bekannt, was am Bus haengt; jeder weitere Durchlauf durch diesen
+    // Zweig waere ein Ausfall und kein Erststart.
+    initial_detect_done_ = true;
 
     ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
     detect_failures_ = 0;
@@ -189,6 +221,52 @@ void UpsHidComponent::note_detect_failure() {
   }
 }
 
+void UpsHidComponent::discard_protocol_on_device_change() {
+  if (!transport_) {
+    return;
+  }
+
+  const uint16_t vendor_id = transport_->get_vendor_id();
+  const uint16_t product_id = transport_->get_product_id();
+
+  // 0/0 heisst "der Transport fuehrt gerade kein Geraet" -- handle_device_gone() setzt
+  // beide Werte beim Abziehen zurueck (transport_esp32.cpp:1055-1057). Daraus folgt
+  // nichts ueber die Identitaet, also wird die zuletzt bekannte festgehalten statt
+  // ueberschrieben. Sonst saehe jede Wiederverbindung wie ein Geraetewechsel aus.
+  if (vendor_id == 0 && product_id == 0) {
+    return;
+  }
+
+  if (device_identity_known_ && (vendor_id != known_vendor_id_ || product_id != known_product_id_)) {
+    // Jetzt haengt wirklich ein anderes Geraet am Bus als das, fuer das der gemerkte Name
+    // und das Protokollobjekt gelten. Nur hier gehoeren beide verworfen: ein
+    // Eaton-Protokoll auf einem fremden Geraet wuerde dessen Report 0x01 als
+    // Eaton-Statusreport lesen und daraus OL/OB erfinden -- genau die Falschmeldung, die
+    // Randbedingung 2 verbietet. Die Ersterkennung fuer das neue Geraet holt der Neustart
+    // der Stufe 4 nach; im Betrieb bleibt die Factory gesperrt, siehe update().
+    ESP_LOGW(TAG, "Geraetewechsel am Bus: 0x%04X:0x%04X statt 0x%04X:0x%04X -- Protokoll '%s' "
+                  "verworfen, Ersterkennung erst nach einem Neustart",
+             vendor_id, product_id, known_vendor_id_, known_product_id_,
+             last_good_protocol_name_.empty() ? "(keines gemerkt)" : last_good_protocol_name_.c_str());
+    last_good_protocol_name_.clear();
+    active_protocol_.reset();
+
+    // Ein laufender Scheibendurchgang gilt damit als beendet -- sein Kandidat gehoert zum
+    // alten Geraet. recovery_stage_end() wie an jedem anderen Ausgang der Stufe, sonst
+    // bliebe recovery_stage_ auf 1 stehen und die usb_state-Entity meldete einen Anlauf,
+    // den es nicht mehr gibt.
+    if (redetect_protocol_) {
+      redetect_protocol_.reset();
+      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
+    }
+    redetect_slice_ = 0;
+  }
+
+  known_vendor_id_ = vendor_id;
+  known_product_id_ = product_id;
+  device_identity_known_ = true;
+}
+
 void UpsHidComponent::evaluate_recovery() {
   // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() erreicht -- das
   // ist der ganze Zweck dieser Funktion, siehe die Begruendung an der Aufrufstelle.
@@ -250,19 +328,20 @@ void UpsHidComponent::maybe_start_protocol_redetect() {
   }
 
   if (last_good_protocol_name_.empty()) {
-    // Kein gemerktes Protokoll. Der Name wird geleert, sobald der Transport die
-    // Verbindung verliert, denn danach kann etwas anderes am Bus haengen als vorher.
-    // Dann ist die gezielte Neuerkennung die falsche Antwort und die Factory die
-    // richtige -- nur sie findet heraus, was jetzt wirklich dranhaengt.
+    // Kein durch einen vollstaendigen Lesezyklus bewaehrter Name -- die Stufe hat nichts,
+    // was sie gezielt neu aufbauen koennte. Sie entfaellt hier ersatzlos; die hoeheren
+    // Stufen sind fuer diesen Fall da.
     //
-    // Das alte Protokollobjekt wird genau hier verworfen, nach einem bestaetigten
-    // Ausfall, und nicht schon beim Verbindungsabriss selbst: sonst folgte auf jeden
-    // kurzen Wackler die volle, blockierende Factory-Erkennung.
-    if (active_protocol_) {
-      ESP_LOGW(TAG, "Erholung: kein bewaehrtes Protokoll gemerkt (Geraet neu enumeriert?) -- "
-                    "Protokollobjekt verworfen, die Factory erkennt neu");
-      active_protocol_.reset();
-    }
+    // Das laufende Protokollobjekt bleibt dabei ausdruecklich stehen. Hier wurde es
+    // frueher verworfen, in der Annahme, ein leerer Name heisse "Geraet neu enumeriert,
+    // die Factory muss suchen". Das war die einzige Stelle, an der der blockierende
+    // Factory-Zweig im laufenden Betrieb erreichbar wurde. Ein leerer Name heisst
+    // seitdem nur noch "seit dem Systemstart hat noch kein Lesezyklus geklappt" -- der
+    // Geraetewechsel wird an der Identitaet erkannt, nicht am leeren Namen. Und solange
+    // ein Protokollobjekt steht, liest update() bei jedem Poll weiter; der erste
+    // geglueckte Lesezyklus setzt den Namen und macht die Stufe damit verfuegbar.
+    ESP_LOGD(TAG, "Erholung Stufe 1 entfaellt: noch kein durch einen Lesezyklus "
+                  "bewaehrtes Protokoll gemerkt");
     return;
   }
 
