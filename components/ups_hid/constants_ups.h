@@ -197,6 +197,12 @@ namespace sensor_type {
     static constexpr const char* UPS_TIMER_REBOOT = "ups_timer_reboot";
     static constexpr const char* UPS_TIMER_SHUTDOWN = "ups_timer_shutdown";
     static constexpr const char* UPS_TIMER_START = "ups_timer_start";
+    // Diagnose. Diese drei werden nicht aus ups_data_ gespeist, sondern bei jedem
+    // update() unmittelbar aus dem Laufzeitzustand -- auch dann, wenn gar nichts
+    // mehr gelesen werden kann. Siehe docs/hid-robustheit.md, Messungen M6 und M8.
+    static constexpr const char* SECONDS_SINCE_LAST_READ = "seconds_since_last_read";
+    static constexpr const char* USB_DEVICES = "usb_devices";
+    static constexpr const char* FREE_HEAP_INTERNAL = "free_heap_internal";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================

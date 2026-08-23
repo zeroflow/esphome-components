@@ -18,6 +18,9 @@ from esphome.const import (
     UNIT_HERTZ,
     UNIT_WATT,
     UNIT_SECOND,
+    UNIT_BYTES,
+    CONF_STATE_CLASS,
+    STATE_CLASS_MEASUREMENT,
 )
 
 
@@ -138,11 +141,36 @@ SENSOR_TYPES = {
         "device_class": DEVICE_CLASS_DURATION,
         "accuracy_decimals": 0,
     },
+    # ==== Diagnose der USB-Strecke ====
+    # Diese drei kommen nicht aus einem Report, sondern bei jedem update() direkt
+    # aus dem Laufzeitzustand -- auch dann, wenn gar nichts mehr gelesen werden kann.
+    # Sie sind die Messinstrumente aus docs/hid-robustheit.md, Abschnitt 7.
+    #
+    # Alter des letzten erfolgreichen Lesezyklus: Saegezahn im Normalbetrieb,
+    # gerade Rampe im Ausfall. Ueberlebt als HA-Historie jeden Neustart.
+    "seconds_since_last_read": {
+        "unit": UNIT_SECOND,
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
+    # Messung M8: fuehrt der USB-Host-Stack das Geraet noch? 1 bei getrenntem
+    # Transport heisst, die billige Erholungsstufe genuegt; 0 heisst Port-Zyklus.
+    "usb_devices": {
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
+    # Messung M6: Stufen von ~300 B je versuchtem Report belegen haengende
+    # Transfers, ein flacher Verlauf widerlegt sie.
+    "free_heap_internal": {
+        "unit": UNIT_BYTES,
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
 }
 
 
 def _apply_type_defaults(config):
-    """Fill unit/device_class/accuracy from SENSOR_TYPES unless the user set them.
+    """Fill unit/device_class/state_class/accuracy from SENSOR_TYPES unless the user set them.
 
     ESPHome removed the runtime setters set_unit_of_measurement()/set_device_class()
     from sensor::Sensor; entity metadata is applied at code generation time from the
@@ -155,6 +183,8 @@ def _apply_type_defaults(config):
         config[CONF_UNIT_OF_MEASUREMENT] = type_defaults["unit"]
     if CONF_DEVICE_CLASS not in config and "device_class" in type_defaults:
         config[CONF_DEVICE_CLASS] = type_defaults["device_class"]
+    if CONF_STATE_CLASS not in config and "state_class" in type_defaults:
+        config[CONF_STATE_CLASS] = type_defaults["state_class"]
     if CONF_ACCURACY_DECIMALS not in config:
         config[CONF_ACCURACY_DECIMALS] = type_defaults.get("accuracy_decimals", 1)
 

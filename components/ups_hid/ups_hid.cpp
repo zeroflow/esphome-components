@@ -16,9 +16,13 @@
 #endif
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#ifdef USE_ESP32
+#include "esp_heap_caps.h"
+#endif
 #include <functional>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 namespace esphome {
 namespace ups_hid {
@@ -40,6 +44,7 @@ void UpsHidComponent::update() {
   // Zuerst und bedingungslos: der USB-Zustand ist gerade dann die einzige
   // Information, wenn unten sofort abgebrochen wird.
   publish_usb_state();
+  publish_diagnostics();
 
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
@@ -70,7 +75,7 @@ void UpsHidComponent::update() {
   if (read_ups_data()) {
     update_sensors();
     consecutive_failures_ = 0;
-    last_successful_read_ = millis();
+    last_successful_read_.store(millis(), std::memory_order_relaxed);
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
@@ -149,14 +154,17 @@ esp_err_t UpsHidComponent::get_string_descriptor(uint8_t string_index, std::stri
 }
 
 uint32_t UpsHidComponent::millis_since_last_read() const {
-  if (last_successful_read_ == 0) {
+  // Genau ein Ladevorgang: bei zwei Zugriffen koennte update() dazwischenschreiben
+  // und die Pruefung gaelte fuer einen anderen Wert als die Subtraktion.
+  const uint32_t last = last_successful_read_.load(std::memory_order_relaxed);
+  if (last == 0) {
     // Noch kein einziger erfolgreicher Zyklus. Ein Alter von 0 waere hier eine
     // Luege -- der NUT-Server duerfte die Daten dann fuer frisch halten.
     return UINT32_MAX;
   }
   // Vorsatz, nicht Versehen: die Subtraktion zweier uint32_t rechnet modulo 2^32,
   // damit stimmt die Differenz auch ueber den 49-Tage-Umlauf von millis() hinweg.
-  return millis() - last_successful_read_;
+  return millis() - last;
 }
 
 bool UpsHidComponent::is_connected() const {
@@ -306,12 +314,66 @@ void UpsHidComponent::publish_usb_state() {
 
   const std::string reason = transport_ ? transport_->get_connection_reason() : "No transport";
 
+  // Messung M5: der Begruendungstext allein laesst offen, welcher Zweig von update()
+  // im Ausfall gelaufen ist -- "Transport meldet getrennt" oder "Transport meldet
+  // verbunden, das Lesen scheitert". Genau diese Unterscheidung entscheidet, welche
+  // Erholungsstufe ueberhaupt greifen kann. Angehaengt wird sie deshalb in stabiler,
+  // maschinell lesbarer Form; der bestehende Text davor bleibt unveraendert, er ist
+  // die Information, die im letzten Ausfall gefehlt hat.
+  //
+  // conn meldet bewusst den Transportzustand und nicht das Mitglied connected_:
+  // das wird nirgends auf true gesetzt (nur in cleanup() auf false) und stuende
+  // dauerhaft auf 0. is_connected() des Transports ist die Bedingung, an der
+  // update() oben tatsaechlich abbiegt -- und nur die beantwortet M5.
+  char suffix[48];
+  snprintf(suffix, sizeof(suffix), " | conn=%d proto=%d fails=%u",
+           (transport_ && transport_->is_connected()) ? 1 : 0,
+           active_protocol_ ? 1 : 0,
+           static_cast<unsigned>(consecutive_failures_));
+  const std::string state = reason + suffix;
+
   // Nur bei Aenderung senden. Der Grund steht sonst alle 10 s unveraendert neu
   // in Log und Recorder, obwohl er sich ueber Stunden nicht bewegt.
-  if (!it->second->has_state() || it->second->state != reason) {
-    it->second->publish_state(reason);
+  if (!it->second->has_state() || it->second->state != state) {
+    it->second->publish_state(state);
   }
 #endif
+}
+
+void UpsHidComponent::publish_diagnostics() {
+#ifdef USE_SENSOR
+  auto publish = [this](const char *type, float value) {
+    auto it = sensors_.find(type);
+    if (it == sensors_.end() || it->second == nullptr) {
+      return;  // Entity nicht konfiguriert -- nichts zu tun.
+    }
+    it->second->publish_state(value);
+  };
+
+  // Alter des letzten erfolgreichen Lesezyklus. Normalbetrieb: Saegezahn zwischen 0
+  // und update_interval. Ausfall: eine gerade Rampe, an der sich der Zeitpunkt des
+  // Abrisses noch Tage spaeter aus der Historie ablesen laesst.
+  //
+  // UINT32_MAX heisst "noch nie gelesen". Daraus 4294967 s zu machen waere ein
+  // Messwert, den es nie gab; NAN laesst die Entity stattdessen unbekannt bleiben.
+  const uint32_t age_ms = millis_since_last_read();
+  publish(sensor_type::SECONDS_SINCE_LAST_READ,
+          age_ms == UINT32_MAX ? NAN : static_cast<float>(age_ms / 1000));
+
+  // Messung M8. -1 heisst "nicht feststellbar" und ist ein anderer Befund als
+  // "null Geraete" -- es darf in der Historie nicht so aussehen.
+  const int devices = transport_ ? transport_->device_count() : -1;
+  publish(sensor_type::USB_DEVICES, devices < 0 ? NAN : static_cast<float>(devices));
+
+  // Messung M6: Stufen von ~300 B je versuchtem Report belegen haengengebliebene
+  // Transfers unmittelbar, ein flacher Verlauf widerlegt sie.
+#ifdef USE_ESP32
+  publish(sensor_type::FREE_HEAP_INTERNAL,
+          static_cast<float>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+#else
+  publish(sensor_type::FREE_HEAP_INTERNAL, NAN);
+#endif
+#endif  // USE_SENSOR
 }
 
 void UpsHidComponent::update_sensors() {

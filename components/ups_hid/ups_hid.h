@@ -26,6 +26,7 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 #include <unordered_map>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 #ifdef USE_ESP32
 #include "esp_err.h"
@@ -158,7 +159,10 @@ namespace esphome
       float fallback_nominal_voltage_{230.0f};  // European standard (230V) for international compatibility
 
       bool connected_{false};
-      uint32_t last_successful_read_{0};
+      // Atomar, weil der Wert seit der Alterspruefung des NUT-Servers und den
+      // Diagnose-Entities task-uebergreifend gelesen wird, waehrend update() ihn
+      // schreibt. Ein einfaches uint32_t waere hier formal ein Data Race.
+      std::atomic<uint32_t> last_successful_read_{0};
       uint32_t consecutive_failures_{0};
       uint32_t max_consecutive_failures_{5};  // Limit re-detection attempts
       UpsData ups_data_;
@@ -206,6 +210,12 @@ namespace esphome
       // das laeuft nur nach einem erfolgreichen Read, also nie im Fehlerfall --
       // genau dann ist der Grund aber interessant.
       void publish_usb_state();
+
+      // Veroeffentlicht die Diagnosewerte (Alter des letzten Reads, vom Host-Stack
+      // gefuehrte Geraete, freier interner Heap). Wie publish_usb_state() bewusst
+      // unbedingt und getrennt von update_sensors(): genau im Ausfall sind das die
+      // einzigen Werte, die die Komponente noch liefern kann.
+      void publish_diagnostics();
       
       // Timer polling methods
       void check_and_update_timers();
