@@ -526,6 +526,11 @@ void NutServerComponent::handle_get_var(NutClient &client, const std::string &ar
   if (!value.empty()) {
     std::string response = "VAR " + get_ups_name() + " " + parts[1] + " \"" + value + "\"\n";
     send_response(client, response);
+  } else if (!ups_data_fresh()) {
+    // upsmon pollt diesen Pfad und muss "diese Variable kenne ich nicht" von "meine
+    // Daten sind veraltet" unterscheiden koennen. VAR-NOT-SUPPORTED liest es sonst als
+    // dauerhaft fehlende Variable statt als Ausfall.
+    send_error(client, "DATA-STALE");
   } else {
     send_error(client, "VAR-NOT-SUPPORTED");
   }
@@ -1023,12 +1028,32 @@ std::vector<std::string> NutServerComponent::split_args(const std::string &args)
   return result;
 }
 
+bool NutServerComponent::ups_data_fresh() const {
+  if (!ups_hid_ || !ups_hid_->is_connected()) {
+    return false;
+  }
+
+  // Die Schwelle wird aus dem Pollintervall abgeleitet statt fest verdrahtet: wer
+  // langsam pollt, darf nicht schon nach dem ersten ausgelassenen Zyklus als veraltet
+  // gelten. Drei verpasste Zyklen sind ein Ausfall, kein Aussetzer.
+  const uint32_t update_interval = ups_hid_->get_update_interval();
+  // Untergrenze 30 s, damit sehr kurze Intervalle nicht bei jedem einzelnen langsamen
+  // Zyklus DATA-STALE melden.
+  const uint32_t max_age_ms = std::max(update_interval * 3, static_cast<uint32_t>(30000));
+
+  // millis_since_last_read() liefert UINT32_MAX, solange nie gelesen wurde -- dieser
+  // Fall faellt hier ohne Sonderbehandlung durch.
+  return ups_hid_->millis_since_last_read() <= max_age_ms;
+}
+
 bool NutServerComponent::has_ups_data() const {
-  return ups_hid_ && ups_hid_->is_connected();
+  return ups_data_fresh();
 }
 
 std::string NutServerComponent::get_ups_status() const {
-  if (!ups_hid_ || !ups_hid_->is_connected()) {
+  // Nicht has_ups_data() umgehen: ein leerer Status ist die ehrliche Antwort auf
+  // veraltete Daten. Sonst entstuende aus frisch geleerten Nichtdaten ein "OB ALARM".
+  if (!ups_data_fresh()) {
     return "";
   }
   

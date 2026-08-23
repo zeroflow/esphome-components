@@ -159,6 +159,11 @@ protected:
   std::string get_ups_model() const;
 
 private:
+  // Sind die zuletzt gelesenen USV-Daten noch aktuell genug, um sie auszuliefern?
+  // Prueft Link *und* Alter -- ein haengender USB-Link liefert sonst beliebig alte
+  // Werte weiter, ohne dass es dem Client auffaellt.
+  bool ups_data_fresh() const;
+
   // Server task management
   static void server_task(void *param);
   TaskHandle_t server_task_handle_{nullptr};
