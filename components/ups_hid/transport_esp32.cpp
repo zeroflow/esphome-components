@@ -1001,9 +1001,21 @@ void Esp32UsbTransport::usb_lib_task(void* arg) {
             }
         }
         
-        if (has_devices && (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE)) {
+        // ALL_FREE feuert, sobald usbh kein Geraet mehr fuehrt (usbh.c:607,622-627 ->
+        // usb_host.c:347-353) -- voellig unabhaengig davon, ob je ein Client
+        // abgemeldet wurde. Frueher wurde das Flag verworfen, wenn kein NO_CLIENTS
+        // vorausging; der Erholungszyklus wartet aber genau darauf.
+        if (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
             ESP_LOGI(ESP32_USB_TAG, "All devices freed");
-            has_clients = false;
+            transport->all_free_seen_.store(true, std::memory_order_release);
+            
+            // Das Verlassen der Schleife bleibt an den NO_CLIENTS-Pfad gebunden:
+            // has_devices wird ausschliesslich dort gesetzt. Ein einzelnes ALL_FREE
+            // bedeutet nur "kein Geraet mehr angesteckt" und wuerde die Bibliothek
+            // sonst mitten im Erholungszyklus deinstallieren.
+            if (has_devices) {
+                has_clients = false;
+            }
         }
     }
     

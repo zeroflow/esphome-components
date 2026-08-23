@@ -75,6 +75,12 @@ private:
     TaskHandle_t usb_client_task_handle_{nullptr};
     std::atomic<bool> usb_tasks_running_{false};
     
+    // Haelt fest, dass der usb_lib_task ein USB_HOST_LIB_EVENT_FLAGS_ALL_FREE
+    // gesehen hat. Das Flag steht nur fuer einen Durchlauf der Ereignisschleife an;
+    // der Erholungszyklus laeuft aber ueber mehrere Durchlaeufe und braucht es
+    // spaeter. Wird hier nur gesetzt -- gelesen und zurueckgesetzt wird es dort.
+    std::atomic<bool> all_free_seen_{false};
+    
     // Error handling
     mutable std::mutex error_mutex_;
     std::string last_error_;
