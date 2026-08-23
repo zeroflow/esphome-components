@@ -353,7 +353,8 @@ namespace esphome
       
       // Verwirft gemerkten Namen und Protokollobjekt, wenn die USB-Identitaet (VID/PID)
       // nicht mehr die ist, fuer die sie gelten. Nur ein solcher Wechsel ist ein
-      // Geraetetausch -- ein blosser Verbindungsabriss ist keiner.
+      // Geraetetausch -- ein blosser Verbindungsabriss ist keiner. Ausgewertet wird nur
+      // bei bestehender Verbindung: ohne sie sind VID/PID im Transport unzuverlaessig.
       void discard_protocol_on_device_change();
 
       // Einstieg in die Erholungsleiter. Wird auf jedem Zweig von update() gerufen,

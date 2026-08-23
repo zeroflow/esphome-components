@@ -63,8 +63,9 @@ void UpsHidComponent::update() {
   // Geraet, das am Bus haengt? Die Antwort steht in der USB-Identitaet, und sie muss vor
   // evaluate_recovery() feststehen -- sonst liefe Stufe 1 mit dem Namen des alten Geraets
   // an und verbrauchte einen Anlauf ihrer Sperrfrist fuer ein Protokoll, das ohnehin
-  // gleich verworfen wird. Meldet der Transport kein Geraet, kehrt die Pruefung sofort
-  // zurueck.
+  // gleich verworfen wird. Meldet der Transport keine benutzbare Verbindung, kehrt die
+  // Pruefung sofort zurueck -- ohne Verbindung sagen VID/PID nichts ueber das Geraet aus,
+  // mit dem geredet wird.
   discard_protocol_on_device_change();
 
   // Die Ausloeserpruefung der Erholung steht hier: vor jeder Verzweigung und vor jedem
@@ -222,17 +223,30 @@ void UpsHidComponent::note_detect_failure() {
 }
 
 void UpsHidComponent::discard_protocol_on_device_change() {
-  if (!transport_) {
+  // Ausgewertet wird nur, solange der Transport eine benutzbare Verbindung meldet. Sonst
+  // sagt device_.vendor_id/product_id nichts ueber das Geraet aus, mit dem hier geredet
+  // wird: der Transport traegt beide schon aus dem Deskriptor ein
+  // (transport_esp32.cpp:962), also *vor* Klassenpruefung, Interface-Claim und
+  // Endpunktsuche, und laesst sie nach einem abgewiesenen Geraet stehen
+  // (:1008-1029) -- handle_device_gone() raeumt sie danach nicht mehr auf, weil das
+  // Handle schon verworfen ist. Ein kurz angestecktes fremdes Geraet oder eine auf halbem
+  // Weg gescheiterte Enumeration saehe ohne diese Pruefung wie ein Geraetetausch aus. Die
+  // Folge waere der schlimmstmoegliche Zustand: Protokoll und Name verworfen, waehrend
+  // initial_detect_done_ gesetzt bleibt -- also keine Erholung mehr bis zum Neustart von
+  // Hand. Genau dagegen ist dieser ganze Umbau gebaut.
+  if (!transport_ || !transport_->is_connected()) {
     return;
   }
 
   const uint16_t vendor_id = transport_->get_vendor_id();
   const uint16_t product_id = transport_->get_product_id();
 
-  // 0/0 heisst "der Transport fuehrt gerade kein Geraet" -- handle_device_gone() setzt
-  // beide Werte beim Abziehen zurueck (transport_esp32.cpp:1055-1057). Daraus folgt
-  // nichts ueber die Identitaet, also wird die zuletzt bekannte festgehalten statt
-  // ueberschrieben. Sonst saehe jede Wiederverbindung wie ein Geraetewechsel aus.
+  // Nicht redundant zur Pruefung oben, sondern deren Rennfenster: is_connected() liest
+  // Atomics, die beiden Getter greifen danach auf device_mutex_ zu. Dazwischen kann
+  // handle_device_gone() gelaufen sein und beide Werte genullt haben
+  // (transport_esp32.cpp:1055-1057). 0/0 heisst dann "kein Geraet mehr da" und ist kein
+  // Geraetewechsel -- die zuletzt bekannte Identitaet bleibt stehen, sonst saehe die
+  // naechste Wiederverbindung wie ein Tausch aus.
   if (vendor_id == 0 && product_id == 0) {
     return;
   }
