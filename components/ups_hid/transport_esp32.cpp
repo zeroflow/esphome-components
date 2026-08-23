@@ -157,6 +157,24 @@ bool Esp32UsbTransport::is_connected() const {
     return connected_.load() && initialized_.load();
 }
 
+int Esp32UsbTransport::device_count() const {
+    if (!initialized_.load()) {
+        // Ohne laufende Host-Bibliothek liefert usb_host_lib_info() nur
+        // ESP_ERR_INVALID_STATE -- das ist "unbekannt", nicht "null Geraete".
+        return -1;
+    }
+    // Einziger usb_host_*-Aufruf, der hier stehen darf: usb_host_lib_info() ist
+    // aus jedem Task erlaubt und nimmt keine blockierende Sperre. Alles andere
+    // gehoert auf usb_lib_task bzw. usb_client_task, weil es den Loop-Task
+    // ueber den 5-s-Watchdog hinaus anhalten koennte.
+    usb_host_lib_info_t info{};
+    esp_err_t ret = usb_host_lib_info(&info);
+    if (ret != ESP_OK) {
+        return -1;
+    }
+    return info.num_devices;
+}
+
 uint16_t Esp32UsbTransport::get_vendor_id() const {
     std::lock_guard<std::mutex> lock(device_mutex_);
     return device_.vendor_id;

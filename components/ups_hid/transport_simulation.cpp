@@ -216,6 +216,13 @@ std::string SimulatedTransport::get_connection_reason() const {
     return is_connected() ? "Connected (simulation)" : "Simulation transport not initialized";
 }
 
+int SimulatedTransport::device_count() const {
+    // Es haengt kein Bus dran, also gibt es auch keinen Host-Stack zu befragen.
+    // -1 ("unbekannt") waere hier trotzdem falsch: der Zustand ist genau bekannt,
+    // das simulierte Geraet gilt als gefuehrt, solange die Verbindung steht.
+    return is_connected() ? 1 : 0;
+}
+
 // Private methods
 
 void SimulatedTransport::update_simulation_data() {

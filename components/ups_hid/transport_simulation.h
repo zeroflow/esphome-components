@@ -39,6 +39,7 @@ public:
     
     std::string get_last_error() const override;
     std::string get_connection_reason() const override;
+    int device_count() const override;
 
 private:
     bool connected_{false};

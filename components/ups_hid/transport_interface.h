@@ -51,6 +51,14 @@ public:
     // get_last_error() ist das auch dann gesetzt, wenn gar keine Verbindung
     // zustande kam, und beschreibt genau den Zweig, der dazu gefuehrt hat.
     virtual std::string get_connection_reason() const = 0;
+
+    // Anzahl der Geraete, die der USB-Host-Stack derzeit fuehrt; -1, wenn sie
+    // nicht zu ermitteln ist. Das ist Messung M8 und die Unterscheidung, die im
+    // letzten Ausfall gefehlt hat: meldet is_connected() false, waehrend der
+    // Stack weiter ein Geraet fuehrt (1), sitzt der Fehler oberhalb des Stacks
+    // und die billige Erholungsstufe genuegt. Bei 0 ist das Geraet auch fuer den
+    // Stack weg, dann hilft nur der Port-Zyklus.
+    virtual int device_count() const = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

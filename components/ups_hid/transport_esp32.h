@@ -48,6 +48,7 @@ public:
     
     std::string get_last_error() const override;
     std::string get_connection_reason() const override;
+    int device_count() const override;
     
     // Anzahl der beim Host-Stack eingereihten, noch nicht abgeschlossenen
     // Control-Transfers. Ein usb_host_device_close() mit eingereihtem EP0-Transfer
