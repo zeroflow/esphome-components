@@ -60,7 +60,27 @@ public:
     ReopenResult reopen_result() const override { return reopen_result_.load(std::memory_order_acquire); }
     void abandon_device_reopen() override;
 
+    bool request_port_power_cycle() override;
+    PortPowerResult port_power_result() const override { return port_power_result_.load(std::memory_order_acquire); }
+    void abandon_port_power_cycle() override;
+
 private:
+    // Wartephasen des Port-Power-Zyklus (Erholungsstufe 3). Geschrieben wird das Feld
+    // ausschliesslich im usb_lib_task -- die gesamte Zustandsmaschine laeuft dort, jeder
+    // andere Task setzt nur eine Flagge. Atomar ist es trotzdem, weil
+    // abandon_port_power_cycle() vom Loop-Task aus daran ablesen muss, ob der Zyklus
+    // wirklich laeuft.
+    //
+    // Die Reihenfolge der Phasen ist keine Stilfrage, sondern die ganze Sache: sie
+    // vermeidet die beiden Panik-Pfade des Port-Zyklus (hub.c:435, hub.c:666).
+    // Herleitung in docs/hid-robustheit.md, Abschnitt 5, "Stufe 3".
+    enum class PortPowerStage : uint8_t {
+        IDLE = 0,       // kein Zyklus unterwegs
+        STARTING,       // Auftrag angenommen, Vorbedingung wird geprueft (Schritte 2, 3)
+        WAIT_GONE,      // Port ist stromlos, es fehlt das ALL_FREE (Schritte 4 bis 7)
+        WAIT_POWER_ON,  // ALL_FREE gesehen, Einschalten laeuft ggf. mit Wiederholung (Schritt 8)
+        WAIT_NEW_DEV,   // Port ist wieder bestromt, es fehlt die Neu-Enumeration (Schritte 9, 10)
+    };
     // USB device structure
     struct UsbDevice {
         usb_host_client_handle_t client_hdl{nullptr};
@@ -121,6 +141,25 @@ private:
     // als jede Vermutung von aussen.
     std::atomic<bool> reopen_busy_{false};
 
+    // Auftragsflagge der Stufe 3, gesetzt vom Loop-Task, abgeholt vom usb_lib_task.
+    // Getrennt vom Ergebnisfeld, weil der Lib-Task sie mit exchange(false) genau einmal
+    // konsumiert -- der Zyklus soll auch dann nur einmal anlaufen, wenn der Task in
+    // derselben Runde mehrfach durch die Ereignisschleife kommt.
+    std::atomic<bool> port_power_requested_{false};
+    // Ergebnis des zuletzt gestellten Auftrags. PENDING heisst "der Zyklus laeuft".
+    std::atomic<PortPowerResult> port_power_result_{PortPowerResult::IDLE};
+    // Laufende Wartephase; siehe PortPowerStage.
+    std::atomic<PortPowerStage> port_power_stage_{PortPowerStage::IDLE};
+    // Tick-Stempel, gegen den die Frist der laufenden Wartephase gerechnet wird. Nur im
+    // usb_lib_task angefasst.
+    TickType_t port_power_phase_start_{0};
+    // Wiederholungen des Einschaltens. _port_cmd_power_on() verlangt
+    // HCD_PORT_STATE_NOT_POWERED (hcd_dwc.c:1210-1223); steht der HCD-Port noch in
+    // RECOVERY, kommt ESP_ERR_INVALID_STATE zurueck, ohne dass etwas passiert waere.
+    // Ohne Wiederholung bliebe der Port dauerhaft stromlos -- die stille Falle des
+    // Einschaltens. Nur im usb_lib_task angefasst.
+    uint8_t port_power_on_attempts_{0};
+
     // Error handling
     mutable std::mutex error_mutex_;
     std::string last_error_;
@@ -167,7 +206,27 @@ private:
     // abgearbeiteten Endpunkt-Ereignissen zusaetzlich vTaskDelay(10) ein
     // (usb_host.c:1490-1494).
     void service_reopen_request();
-    
+
+    // Ein Schritt der Zustandsmaschine des Port-Power-Zyklus (Erholungsstufe 3).
+    // Gehoert ausschliesslich in den usb_lib_task und dort unmittelbar hinter die
+    // Rueckkehr aus usb_host_lib_handle_events(): dort ist die Ereignisschleife gerade
+    // geleert, event_pending also mit hoher Wahrscheinlichkeit 0, und nur dann fuehrt
+    // hcd_port_command() das Kommando ueberhaupt aus (hcd_dwc.c:1457). Andernfalls
+    // liefert es ESP_ERR_INVALID_STATE, und hub_root_stop() haelt das fuer unmoeglich:
+    // assert(ret == ESP_OK) (hub.c:666), auf diesem Build scharf.
+    //
+    // Die Funktion kehrt in jeder Phase sofort zurueck; gewartet wird ueber die
+    // Ereignisschleife, nie mit vTaskDelay.
+    void service_port_power_cycle();
+
+    // Schritt 3: Vorbedingung pruefen und den Port stromlos schalten. Getrennt, weil
+    // genau hier die beiden Panik-Pfade entschieden werden.
+    void begin_port_power_cycle();
+
+    // Zyklus beenden und die Zustandsmaschine auf Anfang stellen. Der eine Ausgang --
+    // ein zweiter waere der, den beim naechsten Umbau jemand vergisst.
+    void finish_port_power_cycle(PortPowerResult result, const char *grund);
+
     esp_err_t setup_usb_host();
     esp_err_t teardown_usb_host();
     esp_err_t find_and_open_device();

@@ -1320,6 +1320,279 @@ void Esp32UsbTransport::service_reopen_request() {
     reopen_result_.store(ok ? ReopenResult::SUCCESS : ReopenResult::FAILED, std::memory_order_release);
 }
 
+// ==================== Erholungsstufe 3: Root-Port-Power-Zyklus ====================
+//
+// Die Massnahme, um die es in diesem ganzen Zyklus geht. usb_host_endpoint_halt(),
+// _flush() und _clear() lehnen Endpunktadresse 0 ausdruecklich ab (usbh.c:197-207) --
+// einen eingereihten EP0-Transfer abzubrechen ist ueber die oeffentliche API nicht
+// moeglich. Der einzige Weg zurueck ist ein Ereignis, das den Stack selbst dazu bringt,
+// EP0 zu spuelen, und das einzige, das man ohne Umstecken ausloesen kann, ist das
+// Abschalten des Root-Ports.
+//
+// Er raeumt sauber ab: der Disconnect ist ein eigener Core-Interrupt, den
+// usb_dwc_hal_port_deinit() nicht maskiert; USBH setzt daraufhin
+// EPn_HALT_FLUSH | EP0_FLUSH | EP0_DEQUEUE | PROP_GONE_EVT in genau dieser Reihenfolge
+// (usbh.c:894-919, :745-760), die Callbacks laufen mit USB_TRANSFER_STATUS_NO_DEVICE an
+// (hcd_dwc.c:1807, :1820), und num_ctrl_xfers_inflight steht auf 0, *bevor* DEV_GONE
+// beim Client ankommt. Weder hcd_urb_dequeue():2661 noch usbh.c:1058 koennen feuern.
+//
+// Er hat aber zwei eigene Panik-Pfade, und die werden ausschliesslich durch die
+// Reihenfolge vermieden -- die Asserts sind auf diesem Build scharf
+// (CONFIG_COMPILER_OPTIMIZATION_ASSERTION_LEVEL=2):
+//   hub.c:435 -- Abschalten ohne enumeriertes Geraet. hub_root_stop() setzt
+//     root_port_state bedingungslos auf NOT_POWERED (hub.c:660), der Disconnect-Handler
+//     leitet daraus "da war ein Geraet" ab (hub.c:424), und dev_tree_node_dev_gone()
+//     liefert dann ESP_ERR_NOT_FOUND in ein ESP_ERROR_CHECK. Dagegen: Schritt 2.
+//   hub.c:666 -- hcd_port_command() fuehrt nichts aus, solange ein Port-Ereignis
+//     unbearbeitet ansteht (hcd_dwc.c:1457); hub_root_stop() haelt das fuer unmoeglich.
+//     Dagegen: nur aus dem usb_lib_task und nur unmittelbar nach der Rueckkehr aus
+//     usb_host_lib_handle_events().
+//
+// Vollstaendige Herleitung mit allen Belegstellen: docs/hid-robustheit.md, Abschnitt 5,
+// "Stufe 3", einzeln geprueft in docs/hid-robustheit/pruefung-v3-portpower.md.
+
+// Schritt 1, Loop-Task-Haelfte: Flagge setzen und den Lib-Task wecken. Mehr passiert
+// hier nicht -- alles Weitere laeuft im usb_lib_task.
+bool Esp32UsbTransport::request_port_power_cycle() {
+    // Ohne laufende Tasks wuerde der Auftrag nie abgearbeitet und die Stufe haenge fuer
+    // immer auf PENDING -- ehrlich ablehnen ist besser als still liegenbleiben.
+    if (!initialized_.load() || !usb_tasks_running_.load()) {
+        return false;
+    }
+
+    if (port_power_result_.load(std::memory_order_acquire) == PortPowerResult::PENDING) {
+        return false;  // laeuft schon
+    }
+
+    port_power_result_.store(PortPowerResult::PENDING, std::memory_order_release);
+    port_power_requested_.store(true, std::memory_order_release);
+
+    // Der Lib-Task haengt in usb_host_lib_handle_events(portMAX_DELAY, ...). Im Ausfall
+    // laeuft kein Verkehr mehr, es kommt also womoeglich nie wieder ein Ereignis, das
+    // ihn von selbst weckt -- ohne diesen Anstoss bliebe der Auftrag ewig liegen.
+    esp_err_t ret = usb_host_lib_unblock();
+    if (ret != ESP_OK) {
+        ESP_LOGE(ESP32_USB_TAG, "Erholungsstufe 3: usb_host_lib_unblock() fehlgeschlagen: %s",
+                 esp_err_to_name(ret));
+        port_power_requested_.store(false, std::memory_order_release);
+        port_power_result_.store(PortPowerResult::FAILED, std::memory_order_release);
+        return false;
+    }
+
+    ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 3 beauftragt: Root-Port stromlos schalten");
+    return true;
+}
+
+void Esp32UsbTransport::abandon_port_power_cycle() {
+    if (port_power_result_.load(std::memory_order_acquire) != PortPowerResult::PENDING) {
+        return;
+    }
+
+    // Laeuft die Zustandsmaschine wirklich, bleibt der Auftrag stehen: jede ihrer
+    // Wartephasen hat eine eigene Frist, sie beantwortet ihn also von selbst. Ihn von
+    // aussen fuer verloren zu erklaeren hiesse, mitten im Zyklus einen Port
+    // zurueckzulassen, den niemand mehr einschaltet.
+    if (port_power_stage_.load(std::memory_order_acquire) != PortPowerStage::IDLE) {
+        ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 3 laeuft noch am Port -- Auftrag bleibt stehen");
+        return;
+    }
+
+    // Sonst hat den Auftrag niemand angenommen: der usb_lib_task ist nicht bis zur
+    // Ereignisschleife gekommen. Ohne diesen Ausgang bliebe die Flagge fuer immer
+    // stehen und jeder weitere Auftrag wuerde abgelehnt.
+    ESP_LOGE(ESP32_USB_TAG, "Erholungsstufe 3 aufgegeben: der usb_lib_task hat den Auftrag "
+                            "nicht angenommen");
+    port_power_requested_.store(false, std::memory_order_release);
+    // Auf ein Ereignis aus einem aufgegebenen Auftrag darf der naechste nicht bauen.
+    all_free_seen_.store(false, std::memory_order_release);
+    port_power_result_.store(PortPowerResult::FAILED, std::memory_order_release);
+}
+
+void Esp32UsbTransport::finish_port_power_cycle(PortPowerResult result, const char *grund) {
+    port_power_stage_.store(PortPowerStage::IDLE, std::memory_order_release);
+    port_power_on_attempts_ = 0;
+    // Der Merker gehoert zu genau diesem Durchlauf. Bliebe er stehen, saehe der naechste
+    // Zyklus in Schritt 6 ein altes Ereignis und liefe sofort weiter -- dieselbe
+    // Einrast-Fehlerklasse, an der dieser Zyklus schon mehrfach repariert hat.
+    all_free_seen_.store(false, std::memory_order_release);
+    port_power_result_.store(result, std::memory_order_release);
+
+    if (result == PortPowerResult::SUCCESS) {
+        ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 3 abgeschlossen: %s", grund);
+    } else {
+        ESP_LOGE(ESP32_USB_TAG, "Erholungsstufe 3 beendet: %s", grund);
+    }
+}
+
+// Schritt 2 und 3. Nur aus service_port_power_cycle() und damit nur aus dem usb_lib_task.
+void Esp32UsbTransport::begin_port_power_cycle() {
+    // --- Schritt 2: Vorbedingung. Ohne genau ein enumeriertes Geraet am Root-Port
+    // laeuft das Abschalten in ESP_ERROR_CHECK(dev_tree_node_dev_gone(...)) (hub.c:435).
+    usb_host_lib_info_t info{};
+    esp_err_t ret = usb_host_lib_info(&info);
+    if (ret != ESP_OK) {
+        finish_port_power_cycle(PortPowerResult::SKIPPED,
+                                "usb_host_lib_info() nicht lesbar, Vorbedingung unbeweisbar");
+        return;
+    }
+    if (info.num_devices != 1) {
+        char grund[112];
+        snprintf(grund, sizeof(grund),
+                 "der Stack fuehrt %d Geraet(e) statt genau eines -- Abschalten waere eine Panik "
+                 "(hub.c:435)", info.num_devices);
+        finish_port_power_cycle(PortPowerResult::SKIPPED, grund);
+        return;
+    }
+
+    // --- Schritt 3: abschalten. Vorher wird nichts geschlossen und nichts freigegeben:
+    // ein usb_host_device_close() mit eingereihtem EP0-Transfer laeuft sicher in
+    // assert(num_ctrl_xfers_inflight == 0) (usbh.c:1058), und
+    // usb_host_device_free_all() loest den eingereihten Transfer gar nicht erst auf
+    // (usbh.c:977-983). Die Reihenfolge ist umgekehrt: erst abschalten, das raeumt ab,
+    // der Close kommt danach von selbst ueber USB_HOST_CLIENT_EVENT_DEV_GONE.
+
+    // Vor dem Start und nicht erst beim Warten: das Flag setzt der Lib-Task selbst, und
+    // ein stehengebliebenes aus einer frueheren Trennung liesse Schritt 6 sofort
+    // weiterlaufen, ohne dass je etwas abgeraeumt worden waere.
+    all_free_seen_.store(false, std::memory_order_release);
+
+    set_connection_reason(usb_reason::POWER_CYCLING);
+
+    ret = usb_host_lib_set_root_port_power(false);
+    if (ret != ESP_OK) {
+        // Kein zweiter Versuch: hub_root_stop() ist idempotent und liefert einen Fehler
+        // nur, wenn der Hub-Treiber gar nicht installiert ist. Wiederholen aendert daran
+        // nichts, und der gefaehrliche Fall waere ohnehin schon in den assert gelaufen.
+        char grund[112];
+        snprintf(grund, sizeof(grund), "Abschalten des Root-Ports fehlgeschlagen: %s",
+                 esp_err_to_name(ret));
+        finish_port_power_cycle(PortPowerResult::FAILED, grund);
+        return;
+    }
+
+    ESP_LOGW(ESP32_USB_TAG, "Erholungsstufe 3: Root-Port ist stromlos, warte auf das Abraeumen");
+    port_power_phase_start_ = xTaskGetTickCount();
+    port_power_on_attempts_ = 0;
+    port_power_stage_.store(PortPowerStage::WAIT_GONE, std::memory_order_release);
+
+    // --- Schritt 4 laeuft jetzt von selbst im Stack: DISCONNINT -> hub.c:424 ->
+    // usbh_devs_remove() -> EPn halt/flush, EP0 flush + dequeue mit NO_DEVICE, danach
+    // DEV_GONE an den Client.
+    // --- Schritt 5 laeuft im usb_client_task: das bestehende handle_device_gone() gibt
+    // das Interface frei und schliesst das Geraet. Ohne diesen Close kein Free, kein
+    // Recycle und kein Wiedereinschalten (hcd_port_recover(), hcd_dwc.c:1553-1555).
+}
+
+void Esp32UsbTransport::service_port_power_cycle() {
+    const TickType_t now = xTaskGetTickCount();
+
+    switch (port_power_stage_.load(std::memory_order_acquire)) {
+        case PortPowerStage::IDLE: {
+            // Schritt 1, Lib-Task-Haelfte: die Flagge genau einmal konsumieren. Nur bei
+            // IDLE -- ein zweiter Zyklus in einen laufenden hinein waere der zweite
+            // Power-OFF, vor dem die Gegenpruefung ausdruecklich warnt.
+            if (!port_power_requested_.exchange(false, std::memory_order_acq_rel)) {
+                return;
+            }
+            // Erst die Zustandsmaschine als belegt melden, dann pruefen und schalten.
+            // Andernfalls saehe abandon_port_power_cycle() in genau diesem Fenster ein
+            // IDLE, erklaerte den Auftrag fuer nicht angenommen -- und der Zyklus liefe
+            // trotzdem los, mit einem Ergebnisfeld, das schon jemand anders beschrieben
+            // hat.
+            port_power_stage_.store(PortPowerStage::STARTING, std::memory_order_release);
+            begin_port_power_cycle();
+            return;
+        }
+
+        case PortPowerStage::STARTING:
+            // Uebergangszustand innerhalb eines einzigen Durchlaufs von
+            // begin_port_power_cycle(); hierher kommt die Schleife nie zurueck.
+            return;
+
+        case PortPowerStage::WAIT_GONE: {
+            // --- Schritt 6: auf USB_HOST_LIB_EVENT_FLAGS_ALL_FREE warten. Das Flag
+            // steht nur fuer einen Durchlauf der Ereignisschleife an; gemerkt hat es
+            // die Schleife unten in all_free_seen_.
+            if (all_free_seen_.load(std::memory_order_acquire)) {
+                all_free_seen_.store(false, std::memory_order_release);
+                ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 3: alle Geraete freigegeben, schalte ein");
+                port_power_phase_start_ = now;
+                port_power_on_attempts_ = 0;
+                port_power_stage_.store(PortPowerStage::WAIT_POWER_ON, std::memory_order_release);
+                return;
+            }
+
+            // --- Schritt 7: bleibt es aus, wird *nicht* erneut abgeschaltet und *nicht*
+            // deinstalliert. Dann hat der Client das Geraet nicht geschlossen, es kommt
+            // nie zur Port-Recovery, und der Port bliebe stromlos -- ohne Panik und ohne
+            // Log. Der einzige Ausweg ist der Neustart, und den faehrt der Loop-Task.
+            if ((now - port_power_phase_start_) >= pdMS_TO_TICKS(recovery::PORT_POWER_ALL_FREE_MS)) {
+                finish_port_power_cycle(PortPowerResult::REBOOT_REQUIRED,
+                                        "kein ALL_FREE nach dem Abschalten -- der Port bleibt "
+                                        "stromlos, nur ein Neustart hilft noch");
+            }
+            return;
+        }
+
+        case PortPowerStage::WAIT_POWER_ON: {
+            // --- Schritt 8: einschalten, mit Wiederholung. _port_cmd_power_on() verlangt
+            // HCD_PORT_STATE_NOT_POWERED (hcd_dwc.c:1210-1223); steht der HCD-Port noch
+            // in RECOVERY, kommt ESP_ERR_INVALID_STATE zurueck, ohne dass etwas
+            // geschehen waere. Ohne Wiederholung bliebe der Port dauerhaft stromlos --
+            // die stille Falle des Einschaltens.
+            port_power_on_attempts_++;
+            esp_err_t ret = usb_host_lib_set_root_port_power(true);
+            if (ret == ESP_OK) {
+                ESP_LOGI(ESP32_USB_TAG, "Erholungsstufe 3: Root-Port wieder bestromt (Versuch %u), "
+                                        "warte auf die Neu-Enumeration",
+                         static_cast<unsigned>(port_power_on_attempts_));
+                port_power_phase_start_ = now;
+                port_power_stage_.store(PortPowerStage::WAIT_NEW_DEV, std::memory_order_release);
+                return;
+            }
+
+            if (ret == ESP_ERR_INVALID_STATE &&
+                port_power_on_attempts_ < recovery::PORT_POWER_ON_MAX_ATTEMPTS) {
+                // Die Port-Recovery ist noch nicht durch. Naechste Runde der
+                // Ereignisschleife, in PORT_POWER_POLL_MS.
+                ESP_LOGD(ESP32_USB_TAG, "Erholungsstufe 3: Einschalten noch nicht moeglich "
+                                        "(Versuch %u von %u)",
+                         static_cast<unsigned>(port_power_on_attempts_),
+                         static_cast<unsigned>(recovery::PORT_POWER_ON_MAX_ATTEMPTS));
+                return;
+            }
+
+            char grund[128];
+            snprintf(grund, sizeof(grund),
+                     "Einschalten des Root-Ports auch nach %u Versuchen fehlgeschlagen: %s",
+                     static_cast<unsigned>(port_power_on_attempts_), esp_err_to_name(ret));
+            finish_port_power_cycle(PortPowerResult::REBOOT_REQUIRED, grund);
+            return;
+        }
+
+        case PortPowerStage::WAIT_NEW_DEV: {
+            // --- Schritt 9 laeuft im usb_client_task: USB_HOST_CLIENT_EVENT_NEW_DEV ->
+            // das bestehende handle_new_device() oeffnet und beansprucht neu.
+            //
+            // --- Schritt 10: erst nach dem geglueckten Claim ist der Zyklus zu Ende.
+            // connected_ wird an genau einer Stelle true, naemlich dort (:1104) -- ein
+            // frueheres Ende meldete Erfolg, ohne dass jemand mit dem Geraet reden kann.
+            if (connected_.load()) {
+                finish_port_power_cycle(PortPowerResult::SUCCESS,
+                                        "Geraet neu enumeriert und beansprucht");
+                return;
+            }
+
+            if ((now - port_power_phase_start_) >= pdMS_TO_TICKS(recovery::PORT_POWER_NEW_DEV_MS)) {
+                finish_port_power_cycle(PortPowerResult::REBOOT_REQUIRED,
+                                        "kein neues Geraet nach dem Einschalten -- die USV meldet "
+                                        "sich nicht zurueck");
+            }
+            return;
+        }
+    }
+}
+
 void Esp32UsbTransport::usb_lib_task(void* arg) {
     Esp32UsbTransport* transport = static_cast<Esp32UsbTransport*>(arg);
     
@@ -1346,12 +1619,30 @@ void Esp32UsbTransport::usb_lib_task(void* arg) {
     bool has_devices = false;
     
     while (has_clients && transport->usb_tasks_running_.load()) {
-        uint32_t event_flags;
-        ret = usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
-        
-        if (ret != ESP_OK) {
+        uint32_t event_flags = 0;
+
+        // Ausserhalb eines Erholungszyklus wird blockierend gewartet -- der Task soll
+        // schlafen, solange nichts passiert. Waehrend eines Zyklus darf er das nicht:
+        // seine Fristen laufen weiter, und im Ausfall kommt womoeglich gar kein Ereignis
+        // mehr, das ihn wecken wuerde. Ein WAIT_GONE, das nie nachrechnet, waere genau
+        // der stille Stillstand, gegen den Schritt 7 gebaut ist.
+        const bool cycle_running =
+            transport->port_power_stage_.load(std::memory_order_acquire) != PortPowerStage::IDLE;
+        const TickType_t wait_ticks =
+            cycle_running ? pdMS_TO_TICKS(recovery::PORT_POWER_POLL_MS) : portMAX_DELAY;
+
+        ret = usb_host_lib_handle_events(wait_ticks, &event_flags);
+
+        if (ret == ESP_ERR_TIMEOUT) {
+            // In diesem Fenster ist nichts passiert. Das ist waehrend eines Zyklus der
+            // Regelfall und kein Fehler -- weiter unten wird trotzdem nachgerechnet.
+            event_flags = 0;
+        } else if (ret != ESP_OK) {
             ESP_LOGE(ESP32_USB_TAG, "USB Host event handling failed: %s", esp_err_to_name(ret));
-            continue;
+            // Kein "continue": die Zustandsmaschine des Port-Zyklus muss auch dann ihre
+            // Fristen nachrechnen, wenn die Ereignisschleife klemmt. Sonst haengt der
+            // Port stromlos an einem Fehler, der mit ihm nichts zu tun hat.
+            event_flags = 0;
         }
 
         // Handle USB Host events (following ESP-IDF v5.4 patterns)
@@ -1382,8 +1673,15 @@ void Esp32UsbTransport::usb_lib_task(void* arg) {
                 has_clients = false;
             }
         }
+
+        // Erholungsstufe 3, unmittelbar nach der Rueckkehr aus handle_events(). Hier und
+        // nirgends sonst: die Ereignisschleife hat gerade geleert, event_pending ist
+        // damit mit hoher Wahrscheinlichkeit 0, und nur dann fuehrt hcd_port_command()
+        // das Port-Kommando ueberhaupt aus (hcd_dwc.c:1457). Aus einem fremden Task
+        // gerufen waere der Ausgang dieses Rennens assert(ret == ESP_OK) (hub.c:666).
+        transport->service_port_power_cycle();
     }
-    
+
     // Cleanup USB Host library
     ESP_LOGI(ESP32_USB_TAG, "Uninstalling USB Host library");
     usb_host_uninstall();

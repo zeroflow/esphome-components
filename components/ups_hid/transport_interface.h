@@ -33,6 +33,22 @@ enum class ReopenResult : uint8_t {
     UNSUPPORTED,       // dieser Transport kennt die Stufe nicht
 };
 
+// Ergebnis eines Root-Port-Power-Zyklus (Erholungsstufe 3).
+//
+// Der Zyklus ist der einzige oeffentliche Weg, einen eingereihten EP0-Transfer wieder
+// loszuwerden: usb_host_endpoint_halt/_flush/_clear lehnen Endpunktadresse 0
+// ausdruecklich ab (usbh.c:197-207). Er laeuft ueber mehrere Sekunden und ueber vier
+// Wartephasen; der Loop-Task stellt nur den Auftrag und holt hier das Ergebnis ab.
+enum class PortPowerResult : uint8_t {
+    IDLE = 0,          // seit dem Systemstart wurde kein Zyklus gefahren
+    PENDING,           // Zyklus laeuft
+    SUCCESS,           // Geraet nach dem Wiedereinschalten neu enumeriert und beansprucht
+    SKIPPED,           // Vorbedingung verletzt -- der Zyklus wurde gar nicht erst ausgeloest
+    FAILED,            // Durchlauf beendet, ohne dass es zum Abschalten kam
+    REBOOT_REQUIRED,   // Zyklus gefahren, aber ohne Rueckkehr des Geraets -- nur ein Neustart hilft noch
+    UNSUPPORTED,       // dieser Transport kennt die Stufe nicht
+};
+
 class IUsbTransport {
 public:
     virtual ~IUsbTransport() = default;
@@ -108,6 +124,30 @@ public:
     // wirkungslos: sein Ergebnis ist naeher an der Wahrheit als jede Vermutung von
     // aussen, und es kommt ohnehin.
     virtual void abandon_device_reopen() = 0;
+
+    // Erholungsstufe 3, angestossen aus dem Loop-Task: den Root-Port stromlos schalten
+    // und wieder einschalten -- die Software-Entsprechung des Umsteckens, und die
+    // einzige Massnahme, die einen dauerhaft eingereihten EP0-Transfer aufloest.
+    //
+    // Der Aufruf setzt nur eine Flagge und weckt den Task, dem die Port-Kommandos
+    // gehoeren; er kehrt sofort zurueck. Die Kommandos selbst gehoeren ausschliesslich
+    // in diesen einen Task: hcd_port_command() fuehrt nichts aus, solange ein
+    // Port-Ereignis unbearbeitet ansteht (hcd_dwc.c:1457), und hub_root_stop() haelt
+    // genau das fuer unmoeglich -- assert(ret == ESP_OK), hub.c:666, auf diesem Build
+    // scharf. Aus einem fremden Task gerufen ist der Ausgang dieses Rennens ein
+    // abort().
+    //
+    // true heisst "Auftrag angenommen", nicht "gelungen".
+    virtual bool request_port_power_cycle() = 0;
+
+    // Ergebnis des zuletzt gestellten Auftrags. PENDING, solange der Zyklus laeuft.
+    virtual PortPowerResult port_power_result() const = 0;
+
+    // Einen Auftrag aufgeben, den niemand mehr abarbeitet -- derselbe Gedanke wie bei
+    // abandon_device_reopen(): jeder Merker braucht einen Pfad, der ihn wieder loescht.
+    // Laeuft die Zustandsmaschine wirklich, bleibt der Aufruf wirkungslos; sie hat fuer
+    // jede ihrer Wartephasen eine eigene Frist und beantwortet den Auftrag selbst.
+    virtual void abandon_port_power_cycle() = 0;
 };
 
 // Forward declaration - implementation in usb_transport_factory.h

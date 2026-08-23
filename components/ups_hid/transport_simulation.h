@@ -53,6 +53,14 @@ public:
     ReopenResult reopen_result() const override { return ReopenResult::UNSUPPORTED; }
     void abandon_device_reopen() override {}
 
+    // Es gibt keinen Root-Port, den man stromlos schalten koennte -- und schon gar
+    // keinen haengenden EP0-Transfer, den das aufloesen muesste. Auch hier kein
+    // vorgetaeuschter Erfolg: ein SUCCESS meldete der Komponente, ein Ausfall sei
+    // behoben, den es nie gab.
+    bool request_port_power_cycle() override { return false; }
+    PortPowerResult port_power_result() const override { return PortPowerResult::UNSUPPORTED; }
+    void abandon_port_power_cycle() override {}
+
 private:
     bool connected_{false};
     bool initialized_{false};

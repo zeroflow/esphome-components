@@ -52,6 +52,43 @@ namespace recovery {
     // bei einem haengenden EP0-Transfer aus.
     static constexpr uint32_t STAGE2_INFLIGHT_WAIT_MS = 20000;
 
+    // Stufe 3 (Root-Port stromlos schalten) laeuft an, wenn so viele Poll-Intervalle
+    // ohne einen erfolgreichen Lesezyklus vergangen sind. Bei update_interval: 10s sind
+    // das 150 s.
+    //
+    // Der zeitbasierte Ausloeser ist nicht bloss eine zweite Meinung neben "Stufe 2 hat
+    // ihre Anlaeufe verbraucht": bleibt der usb_client_task wirklich verkeilt, nimmt
+    // Stufe 2 gar keinen Auftrag mehr an, verbucht damit auch keinen Anlauf, und ein
+    // Ausloeser, der auf ihre Anlaeufe wartet, wartet fuer immer. Die kaputte Vorstufe
+    // wuerde genau die Stufe blockieren, die den Schaden beheben soll.
+    static constexpr uint32_t STAGE3_TRIGGER_INTERVALS = 15;
+
+    // Frist auf USB_HOST_LIB_EVENT_FLAGS_ALL_FREE nach dem Abschalten (Schritt 6/7).
+    // Laeuft sie ab, wird *nicht* erneut abgeschaltet und *nicht* deinstalliert: dann
+    // hat der Client das Geraet nicht geschlossen, es kommt nie zur Port-Recovery
+    // (hcd_dwc.c:1553-1555), der Port bliebe stumm und stromlos. Das ist der leise
+    // Fehlausgang, und dagegen hilft nur der Neustart.
+    static constexpr uint32_t PORT_POWER_ALL_FREE_MS = 2000;
+
+    // Taktung der Zustandsmaschine waehrend eines Zyklus: so lange wartet der
+    // usb_lib_task hoechstens auf ein Ereignis, bevor er seine Fristen nachrechnet.
+    // Ausserhalb eines Zyklus bleibt es bei portMAX_DELAY.
+    static constexpr uint32_t PORT_POWER_POLL_MS = 100;
+
+    // Hoechstzahl der Einschaltversuche (Schritt 8), also ~10 x PORT_POWER_POLL_MS.
+    static constexpr uint8_t PORT_POWER_ON_MAX_ATTEMPTS = 10;
+
+    // Frist auf die Neu-Enumeration nach dem Einschalten (Schritt 10). Espressifs
+    // eigener Ablauf erwartet das Geraet binnen ~3 s zurueck; der Rest ist Luft fuer
+    // Debounce (CONFIG_USB_HOST_DEBOUNCE_DELAY_MS) und die Enumeration selbst.
+    static constexpr uint32_t PORT_POWER_NEW_DEV_MS = 10000;
+
+    // Notbremse der Komponente: so lange darf der Transport hoechstens PENDING melden.
+    // Die Summe aller Phasenfristen ist rund 13 s; laeuft es laenger, antwortet der
+    // usb_lib_task nicht mehr, und dann muss die Komponente ihre Buchfuehrung selbst
+    // freigeben, statt mit ihm zu haengen.
+    static constexpr uint32_t PORT_POWER_TOTAL_LIMIT_MS = 30000;
+
     // Letzter Rueckfall der Stufenaufsicht: so lange darf eine Stufe hoechstens laufen,
     // bevor sie unabhaengig von jedem stufenspezifischen Grund abgebrochen wird.
     //
@@ -240,6 +277,11 @@ namespace sensor_type {
     static constexpr const char* SECONDS_SINCE_LAST_READ = "seconds_since_last_read";
     static constexpr const char* USB_DEVICES = "usb_devices";
     static constexpr const char* FREE_HEAP_INTERNAL = "free_heap_internal";
+    // Zaehler der gefahrenen Port-Power-Zyklen (Erholungsstufe 3) ueber die gesamte
+    // Laufzeit. Schritt 11 der Abfolge verlangt ihn ausdruecklich als Entity: der
+    // Zyklus ist der einzige Eingriff der Leiter, der den Bus wirklich abschaltet, und
+    // wie oft das Geraet zu diesem Mittel greifen musste, gehoert nach aussen sichtbar.
+    static constexpr const char* USB_RECOVERY_CYCLES = "usb_recovery_cycles";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================
@@ -294,6 +336,7 @@ namespace usb_reason {
     static constexpr const char* ALREADY_CONNECTED = "Another device ignored, already connected";
     static constexpr const char* LIST_FAILED = "Device list unreadable";
     static constexpr const char* REOPENING = "Recovery: reopening device";
+    static constexpr const char* POWER_CYCLING = "Recovery: root port power cycle";
 }
 
 // ==================== Input Sensitivity Values ====================
