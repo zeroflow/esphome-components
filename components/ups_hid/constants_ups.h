@@ -162,6 +162,44 @@ namespace recovery {
     static constexpr uint32_t STAGE_RUNTIME_LIMIT_MS = 600000;
 }
 
+// ==================== Letzter Fehlergrund einer Erholungsstufe (DIAG-02) ====================
+//
+// abandon_recovery_stage() fuehrt den Grund eines Abbruchs heute schon als Freitext fuer
+// den Sensor "last_recovery" -- ausfuehrlich, aber nicht maschinell auswertbar und ohne
+// Garantie, dass sich der Wortlaut nie aendert. Dieses Enum ist der zusaetzliche,
+// maschinenlesbare Kanal daneben (D-11): jeder Wert ist aus einem tatsaechlich
+// vorhandenen Freitextgrund abgeleitet, keiner ist erfunden.
+//
+// Die kurzen Marken, die die freie Funktion darunter liefert, werden Teil der HA-Historie
+// (text_sensor "last_recovery_reason") und duerfen deshalb spaeter nicht mehr umbenannt
+// werden -- eine Umbenennung sprengte jede bestehende Automatisierung, die sich auf den
+// Wortlaut stuetzt.
+enum class RecoveryFailureReason : uint8_t {
+    NONE = 0,                    // noch kein Abbruch, seit dem Boot oder seit recovery_reset()
+    TRANSPORT_DISCONNECTED,      // "Transport meldet getrennt, es kommt keine Scheibe mehr"
+    NO_TRANSPORT,                // "kein Transport mehr, der den Zyklus beantworten koennte" / "kein Transport mehr"
+    TIME_BUDGET_EXCEEDED,        // "Zeitdeckel ueberschritten, die Stufe kommt nicht zum Ende"
+    CLIENT_TASK_UNRESPONSIVE,    // "der usb_client_task antwortet nicht"
+    LIB_TASK_UNRESPONSIVE,       // "der usb_lib_task antwortet nicht" -- nur im geschuetzten Stufe-3-Bereich erreichbar
+};
+
+// Kurze, stabile Marke je Fehlergrund fuer die HA-Entity. NONE faellt bewusst auf denselben
+// default-Zweig wie ein (bei einem enum class ueber uint8_t technisch nicht ausschliessbarer)
+// unbekannter Rohwert -- "kein Abbruch" und "kein bekannter Grund" sind fuer die Entity
+// ohnehin dieselbe Aussage: nichts zu melden.
+constexpr const char *recovery_failure_reason_token(RecoveryFailureReason grund) {
+    switch (grund) {
+        case RecoveryFailureReason::TRANSPORT_DISCONNECTED: return "transport_disconnected";
+        case RecoveryFailureReason::NO_TRANSPORT: return "no_transport";
+        case RecoveryFailureReason::TIME_BUDGET_EXCEEDED: return "time_budget";
+        case RecoveryFailureReason::CLIENT_TASK_UNRESPONSIVE: return "client_task_stuck";
+        case RecoveryFailureReason::LIB_TASK_UNRESPONSIVE: return "lib_task_stuck";
+        case RecoveryFailureReason::NONE:
+        default:
+            return "none";
+    }
+}
+
 // ==================== Protocol Limits ====================
 namespace limits {
     static constexpr uint32_t MAX_CONSECUTIVE_FAILURES = 5;
@@ -401,6 +439,11 @@ namespace text_sensor_type {
     // wieder veroeffentlicht -- ein automatischer Neustart loescht sonst die einzige
     // Spur des Ausfalls, den er beheben soll.
     static constexpr const char* LAST_RECOVERY = "last_recovery";
+    // Letzter Fehlergrund einer Erholungsstufe als kurze, stabile Marke (DIAG-02, siehe
+    // RecoveryFailureReason weiter oben in dieser Datei). last_recovery traegt den vollen
+    // Zustand vor dem letzten Neustart; dieser Sensor traegt die kurze, ueber die Laufzeit
+    // stabile Marke, auf die sich eine HA-Automatisierung stuetzen kann.
+    static constexpr const char* LAST_RECOVERY_REASON = "last_recovery_reason";
 }
 
 // ==================== USB Connection Reasons ====================

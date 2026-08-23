@@ -36,6 +36,11 @@ TEXT_SENSOR_TYPES = [
     # veroeffentlicht -- ein automatischer Neustart loescht sonst die einzige Spur des
     # Ausfalls, den er beheben soll.
     "last_recovery",
+    # Letzter Fehlergrund einer Erholungsstufe als kurze, stabile Marke (DIAG-02).
+    # last_recovery traegt den vollen Zustand vor dem letzten Neustart, dieser Typ die
+    # kurze, ueber die Laufzeit stabile Marke fuer eine HA-Automatisierung. Kein
+    # device_class: text_sensor kennt nur "timestamp" und "date", keins davon passt hier.
+    "last_recovery_reason",
 ]
 
 

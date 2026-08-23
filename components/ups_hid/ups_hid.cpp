@@ -33,6 +33,13 @@ namespace ups_hid {
 void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETTING_UP);
 
+  // Anders als reboot_budget_ liegt der letzte Fehlergrund (DIAG-02) nicht im NVS -- ein
+  // Neustart loescht die Vorgeschichte legitim mit, denn last_recovery traegt die
+  // ausfuehrliche Beweissicherung dieses Neustarts bereits ueber die Grenze hinweg.
+  // Explizit statt nur ueber den Default-Initialisierer in ups_hid.h, damit dieser
+  // Startzustand hier direkt sichtbar ist.
+  last_failure_reason_ = RecoveryFailureReason::NONE;
+
   // Vor allem anderen, und ausdruecklich vor dem mark_failed() darunter: das Budget der
   // Stufe 4 ist der einzige Zustand, der einen Neustart ueberlebt, und ein nicht
   // geladenes Budget saehe aus wie ein volles. Kommt die Komponente hier gar nicht
@@ -315,7 +322,8 @@ void UpsHidComponent::discard_protocol_on_device_change() {
   device_identity_known_ = true;
 }
 
-void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *grund) {
+void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *grund,
+                                              RecoveryFailureReason grund_enum) {
   // Der eine Ausgang fuer jede Stufe, die nicht mehr weiterkommt. Jede Stufe raeumt hier
   // ihren eigenen Zustand ab; ein zweiter Aufraeumpfad je Stufe waere genau der, den
   // beim naechsten Umbau jemand vergisst.
@@ -376,6 +384,9 @@ void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *gr
   }
 
   ESP_LOGW(TAG, "Erholung Stufe %u abgebrochen: %s", static_cast<unsigned>(stage), grund);
+  // DIAG-02: der maschinenlesbare Kanal neben dem Freitext oben. Wird hier und nur hier
+  // gesetzt -- diese Funktion ist der eine Ausgang jeder gescheiterten Stufe.
+  last_failure_reason_ = grund_enum;
   recovery_stage_end(stage);
 }
 
@@ -394,7 +405,8 @@ void UpsHidComponent::supervise_recovery_stage() {
   // billigste Stufe der Leiter wuerde dauerhaft die naechste blockieren -- und zwar
   // ausgerechnet in dem Zustand, fuer den die naechste gebaut ist.
   if (stage == RecoveryStage::REDETECT_PROTOCOL && (!transport_ || !transport_->is_connected())) {
-    abandon_recovery_stage(stage, "Transport meldet getrennt, es kommt keine Scheibe mehr");
+    abandon_recovery_stage(stage, "Transport meldet getrennt, es kommt keine Scheibe mehr",
+                            RecoveryFailureReason::TRANSPORT_DISCONNECTED);
     return;
   }
 
@@ -410,7 +422,8 @@ void UpsHidComponent::supervise_recovery_stage() {
   // stehen, weil der Enum-Wert weiterhin existiert und ein Build mit gesetztem Guard
   // denselben Schutz braucht.
   if (stage == RecoveryStage::PORT_POWER_CYCLE && !transport_) {
-    abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte");
+    abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte",
+                            RecoveryFailureReason::NO_TRANSPORT);
     return;
   }
 
@@ -427,7 +440,8 @@ void UpsHidComponent::supervise_recovery_stage() {
   const uint32_t running_ms = millis() - recovery_[idx].last_attempt_ms;
   const uint32_t limit_ms = std::max(recovery::STAGE_RUNTIME_LIMIT_MS, 16 * get_update_interval());
   if (running_ms > limit_ms) {
-    abandon_recovery_stage(stage, "Zeitdeckel ueberschritten, die Stufe kommt nicht zum Ende");
+    abandon_recovery_stage(stage, "Zeitdeckel ueberschritten, die Stufe kommt nicht zum Ende",
+                        RecoveryFailureReason::TIME_BUDGET_EXCEEDED);
   }
 }
 
@@ -558,7 +572,8 @@ void UpsHidComponent::maybe_start_device_reopen() {
 
 bool UpsHidComponent::poll_device_reopen() {
   if (!transport_) {
-    abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "kein Transport mehr");
+    abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "kein Transport mehr",
+                        RecoveryFailureReason::NO_TRANSPORT);
     return true;
   }
 
@@ -597,7 +612,8 @@ bool UpsHidComponent::poll_device_reopen() {
       // zieht auch den Auftrag beim Transport zurueck. Ohne das bliebe reopen_result()
       // fuer immer PENDING, jeder weitere Auftrag wuerde abgelehnt, und Stufe 3 bekaeme
       // nie das Signal, dass diese Stufe fertig ist.
-      abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "der usb_client_task antwortet nicht");
+      abandon_recovery_stage(RecoveryStage::REOPEN_DEVICE, "der usb_client_task antwortet nicht",
+                          RecoveryFailureReason::CLIENT_TASK_UNRESPONSIVE);
       return true;
     }
 
@@ -726,7 +742,8 @@ void UpsHidComponent::maybe_start_port_power_cycle() {
 
 bool UpsHidComponent::poll_port_power_cycle() {
   if (!transport_) {
-    abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "kein Transport mehr");
+    abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "kein Transport mehr",
+                        RecoveryFailureReason::NO_TRANSPORT);
     return true;
   }
 
@@ -751,7 +768,8 @@ bool UpsHidComponent::poll_port_power_cycle() {
                static_cast<unsigned>(running_ms));
       // Ueber den gemeinsamen Ausgang: nur er zieht den Auftrag beim Transport zurueck
       // und setzt dort all_free_seen_ mit.
-      abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "der usb_lib_task antwortet nicht");
+      abandon_recovery_stage(RecoveryStage::PORT_POWER_CYCLE, "der usb_lib_task antwortet nicht",
+                          RecoveryFailureReason::LIB_TASK_UNRESPONSIVE);
       return true;
     }
 
@@ -2201,6 +2219,20 @@ void UpsHidComponent::publish_diagnostics() {
   publish(sensor_type::RECOVERY_ERRORS_STAGE4,
           static_cast<float>(get_recovery_total_attempts(RecoveryStage::REBOOT)));
 #endif  // USE_SENSOR
+
+#ifdef USE_TEXT_SENSOR
+  // Letzter Fehlergrund einer Erholungsstufe als kurze, stabile Marke (DIAG-02). Eigener
+  // Block hinter dem USE_SENSOR-Block, weil dies ein text_sensor ist, kein sensor -- die
+  // beiden Entity-Arten haben getrennte Registries (text_sensors_ statt sensors_). Nur
+  // bei Aenderung senden, dasselbe Muster wie publish_recovery_state().
+  auto reason_it = text_sensors_.find(text_sensor_type::LAST_RECOVERY_REASON);
+  if (reason_it != text_sensors_.end() && reason_it->second != nullptr) {
+    const std::string state(recovery_failure_reason_token(last_failure_reason_));
+    if (!reason_it->second->has_state() || reason_it->second->state != state) {
+      reason_it->second->publish_state(state);
+    }
+  }
+#endif  // USE_TEXT_SENSOR
 }
 
 void UpsHidComponent::update_sensors() {

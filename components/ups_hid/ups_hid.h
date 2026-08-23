@@ -51,6 +51,11 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 #include "transport_interface.h"
 #include "protocol_factory.h"
 #include "constants_hid.h"
+// RecoveryFailureReason (DIAG-02) wird als Membertyp und Parametertyp in dieser Datei
+// selbst gebraucht (last_failure_reason_, abandon_recovery_stage()) -- ohne diesen
+// Include waere der Typ hier nicht deklariert, auch wenn ups_hid.cpp ihn ohnehin
+// einbindet.
+#include "constants_ups.h"
 
 namespace esphome
 {
@@ -334,6 +339,13 @@ namespace esphome
       // einem Anlauf steckt.
       RecoveryStage recovery_stage_{RecoveryStage::NONE};
 
+      // Letzter Grund, an dem eine Erholungsstufe abgebrochen wurde (DIAG-02), als kurzes
+      // Enum neben dem Freitext, den last_recovery traegt. recovery_reset() loescht ihn
+      // bewusst nicht -- er ist Historie und beantwortet nach einem ueberstandenen
+      // Ausfall, woran es lag; ein Wert, der beim ersten erfolgreichen Read verschwindet,
+      // waere in der HA-Historie genau dann weg, wenn man ihn braucht.
+      RecoveryFailureReason last_failure_reason_{RecoveryFailureReason::NONE};
+
       // Name des zuletzt erfolgreich erkannten Protokolls. Der Wiederanlauf baut
       // gezielt dieses Protokoll neu auf, statt die Factory noch einmal suchen zu
       // lassen: create_for_vendor() probiert nach den Vendor-Protokollen die
@@ -553,7 +565,12 @@ namespace esphome
       // stufeneigenen Zustand ab, loggt den Grund und meldet den Durchlauf als beendet.
       // Jeder Merker, den eine Stufe setzt, wird genau hier wieder geloescht -- ein
       // zweiter Aufraeumpfad je Stufe waere der naechste, den jemand vergisst.
-      void abandon_recovery_stage(RecoveryStage stage, const char *grund);
+      //
+      // grund bleibt der ausfuehrliche Freitext fuer den bestehenden last_recovery-Sensor
+      // (Beweissicherung); grund_enum ist der zusaetzliche, maschinenlesbare Kanal fuer
+      // DIAG-02 (last_recovery_reason) -- beide beschreiben denselben Abbruch, keiner
+      // ersetzt den anderen.
+      void abandon_recovery_stage(RecoveryStage stage, const char *grund, RecoveryFailureReason grund_enum);
 
       // Erholungsstufe 2: prueft die Ausloeser und beauftragt den Transport, das Geraet
       // zu schliessen und neu zu oeffnen. Hier laeuft kein einziger usb_host_*-Aufruf --
