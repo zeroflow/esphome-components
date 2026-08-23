@@ -96,6 +96,10 @@ namespace esphome
       std::string get_protocol_name() const;
       uint32_t get_protocol_timeout() const { return protocol_timeout_ms_; }
       float get_fallback_nominal_voltage() const { return fallback_nominal_voltage_; }
+
+      // Millisekunden seit dem letzten erfolgreichen Lesezyklus. UINT32_MAX, solange es
+      // noch keinen gab -- damit ist "nie gelesen" nicht von "gerade gelesen" zu verwechseln.
+      uint32_t millis_since_last_read() const;
       
       // Convenient state getters for lambda expressions (no sensor entities required)
       bool is_online() const;

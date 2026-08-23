@@ -18,6 +18,7 @@
 #include "esphome/core/application.h"
 #include <functional>
 #include <cmath>
+#include <cstdint>
 
 namespace esphome {
 namespace ups_hid {
@@ -145,6 +146,17 @@ esp_err_t UpsHidComponent::get_string_descriptor(uint8_t string_index, std::stri
     return ESP_ERR_INVALID_STATE;
   }
   return transport_->get_string_descriptor(string_index, result);
+}
+
+uint32_t UpsHidComponent::millis_since_last_read() const {
+  if (last_successful_read_ == 0) {
+    // Noch kein einziger erfolgreicher Zyklus. Ein Alter von 0 waere hier eine
+    // Luege -- der NUT-Server duerfte die Daten dann fuer frisch halten.
+    return UINT32_MAX;
+  }
+  // Vorsatz, nicht Versehen: die Subtraktion zweier uint32_t rechnet modulo 2^32,
+  // damit stimmt die Differenz auch ueber den 49-Tage-Umlauf von millis() hinweg.
+  return millis() - last_successful_read_;
 }
 
 bool UpsHidComponent::is_connected() const {
