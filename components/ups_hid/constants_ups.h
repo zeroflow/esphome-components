@@ -364,6 +364,12 @@ namespace sensor_type {
     static constexpr const char* INPUT_TRANSFER_HIGH = "input_transfer_high";
     static constexpr const char* BATTERY_RUNTIME_LOW = "battery_runtime_low";
     static constexpr const char* BATTERY_CHARGE_LOW = "battery_charge_low";
+    // Gegenprobe zu BATTERY_CHARGE_LOW, Report 0x22 statt 0x08 (D-05 aus
+    // 02-CONTEXT.md). Rohwert der Gegenprobe, speist keine bestehende Entity.
+    static constexpr const char* BATTERY_CHARGE_LOW_SETTING = "battery_charge_low_setting";
+    // Differenz beider Register in Prozentpunkten (0x22 minus 0x08). Ein Wert
+    // ungleich null ist die Messung, die die Registerfrage aus D-05 neu eroeffnet.
+    static constexpr const char* BATTERY_CHARGE_LOW_DELTA = "battery_charge_low_delta";
     static constexpr const char* UPS_REALPOWER_NOMINAL = "ups_realpower_nominal";
     static constexpr const char* UPS_DELAY_SHUTDOWN = "ups_delay_shutdown";
     static constexpr const char* UPS_DELAY_START = "ups_delay_start";

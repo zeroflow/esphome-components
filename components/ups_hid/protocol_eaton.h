@@ -194,6 +194,7 @@ class EatonProtocol : public UpsProtocolBase {
   void parse_battery_runtime_report(const HidReport &report, UpsData &data);
   void parse_battery_system_report(const HidReport &report, UpsData &data);
   void parse_battery_capacity_report(const HidReport &report, UpsData &data);
+  void parse_capacity_limit_setting_report(const HidReport &report, UpsData &data);
   void parse_delay_shutdown_report(const HidReport &report, UpsData &data);
   void parse_delay_start_report(const HidReport &report, UpsData &data);
   void parse_battery_static_capacity_report(const HidReport &report, UpsData &data);

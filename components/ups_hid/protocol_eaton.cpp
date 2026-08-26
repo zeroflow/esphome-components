@@ -389,6 +389,28 @@ bool EatonProtocol::read_data(UpsData &data) {
     read_frequency_data(data);
   }
 
+  // Gegenprobe zu Report 0x08, spekulativ und additiv (D-04/D-05 aus 02-CONTEXT.md).
+  // Steht bewusst als letzter Lesevorgang der ganzen Kette (D-07): bei
+  // update_interval 10s gegen protocol_timeout 15s wuerde ein Report, der haengt
+  // statt schnell zu scheitern, jeden nachfolgenden Lesevorgang verdraengen -- die
+  // budgetkritischen Pflichtreports 0x01/0x06/0x08 sind an dieser Stelle laengst
+  // gelesen. read_hid_report() bleibt unveraendert und bekommt keine _ex-Variante
+  // (Begruendung: 02-01-PLAN.md Abschnitt "Planer-Entscheidung") -- die
+  // Zwei-Versuchs-Kosten aus 02-RESEARCH.md Pitfall 3 gelten hier wie ueberall.
+  HidReport capacity_limit_setting_report;
+  if (budget_reicht() && read_hid_report(CAPACITY_LIMIT_SETTING_REPORT_ID, capacity_limit_setting_report)) {
+    parse_capacity_limit_setting_report(capacity_limit_setting_report, data);
+    any_report = true;
+  } else {
+    // Der konkrete esp_err_t beider Versuche (Feature, dann Input) steht bereits in
+    // der unmittelbar davorstehenden Logzeile von read_hid_report() ("Feature Report
+    // 0x22 failed: ..." / "Input Report 0x22 failed: ..."). Ein ESP_ERR_TIMEOUT dort
+    // belegt nicht, dass der Report nicht existiert -- nur ein STALL
+    // (ESP_ERR_INVALID_RESPONSE) traegt diese Aussage (02-01-PLAN.md).
+    ESP_LOGD(EATON_TAG, "0x22-Gegenprobe: Report 0x%02X ohne Antwort, esp_err_t siehe vorige Zeile",
+             CAPACITY_LIMIT_SETTING_REPORT_ID);
+  }
+
   if (budget_abbruch) {
     // Genau eine Zeile je abgebrochenem Zyklus, nicht je uebersprungenem Report. Ohne
     // sie ist die Ursachensuche beim naechsten Mal wieder blind: von aussen saehe ein
@@ -1166,6 +1188,25 @@ void EatonProtocol::parse_battery_capacity_report(const HidReport &report, UpsDa
     ESP_LOGD(EATON_TAG, "Eaton FullChargeCapacity: %d%% (always 100%% for healthy battery)", full_charge_capacity);
     // Note: battery_status is now set from charging state in parse_present_status_report
   }*/
+}
+
+void EatonProtocol::parse_capacity_limit_setting_report(const HidReport &report, UpsData &data) {
+  if (report.data.size() < 2) {
+    ESP_LOGW(EATON_TAG, "Capacity limit setting report too short: %zu bytes", report.data.size());
+    return;
+  }
+
+  // Path: UPS.PowerSummary.RemainingCapacityLimitSetting, Type: Feature, ReportID: 0x22, Offset: 0, Size: 8
+  //
+  // Reine Gegenprobe zu Report 0x08 (D-05 aus 02-CONTEXT.md): data.battery.charge_low
+  // bleibt an dieser Stelle unangetastet und wird ausschliesslich von
+  // parse_battery_capacity_report() gesetzt. Eine bestehende Entity darf nie die Quelle
+  // wechseln (D-12 aus Phase 1) -- eine Umwidmung risse eine nicht schliessbare Luecke
+  // in die HA-Historie.
+  uint8_t setting = report.data[1];
+  data.battery.charge_low_setting = static_cast<float>(setting);
+  ESP_LOGI(EATON_TAG, "0x22-Gegenprobe: Eaton CapacityLimitSetting %.0f%% (raw: %d)",
+            data.battery.charge_low_setting, setting);
 }
 
 bool EatonProtocol::beeper_enable() {

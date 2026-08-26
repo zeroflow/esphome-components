@@ -123,6 +123,21 @@ SENSOR_TYPES = {
         "device_class": DEVICE_CLASS_BATTERY,
         "accuracy_decimals": 0,
     },
+    # Gegenprobe zu battery_charge_low, Report 0x22 statt 0x08 (D-05 aus
+    # 02-CONTEXT.md). Rohwert, identisches Schema wie das Vorbild.
+    "battery_charge_low_setting": {
+        "unit": UNIT_PERCENT,
+        "device_class": DEVICE_CLASS_BATTERY,
+        "accuracy_decimals": 0,
+    },
+    # Differenz beider Register (0x22 minus 0x08) in Prozentpunkten. Kein
+    # device_class: eine Differenz ist kein Ladezustand, und DEVICE_CLASS_BATTERY
+    # erwartet in Home Assistant einen Wert zwischen 0 und 100.
+    "battery_charge_low_delta": {
+        "unit": UNIT_PERCENT,
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
     "battery_charge_warning": {
         "unit": UNIT_PERCENT,
         "device_class": DEVICE_CLASS_BATTERY,

@@ -15,6 +15,11 @@ struct BatteryData {
   
   // Battery thresholds
   float charge_low{NAN};               // Low battery threshold (%)
+  // Gegenprobe zu charge_low: Rohwert aus Report 0x22 (RemainingCapacityLimitSetting),
+  // waehrend charge_low aus Report 0x08 (RemainingCapacityLimit) stammt (02-CONTEXT.md
+  // D-05). Rein additiv -- speist weder is_low() noch is_valid() noch eine bestehende
+  // Entity; eine bestehende Entity wechselt nie die Quelle (D-12 aus Phase 1).
+  float charge_low_setting{NAN};       // Gegenprobe zu charge_low, Report 0x22 (D-05)
   float charge_warning{NAN};           // Warning battery threshold (%)
   float runtime_low{NAN};              // Low runtime threshold (minutes)
   

@@ -2295,6 +2295,17 @@ void UpsHidComponent::update_sensors() {
       // sensor.py has always offered this type, but update_sensors() had no
       // branch for it, so the entity never left "NA".
       value = ups_data_.battery.charge_low;
+    } else if (type == sensor_type::BATTERY_CHARGE_LOW_SETTING &&
+               !std::isnan(ups_data_.battery.charge_low_setting)) {
+      // Gegenprobe zu Report 0x08 (D-05 aus 02-CONTEXT.md). Bleibt ohne Wert, solange
+      // Report 0x22 nie geantwortet hat -- kein erfundener Messwert.
+      value = ups_data_.battery.charge_low_setting;
+    } else if (type == sensor_type::BATTERY_CHARGE_LOW_DELTA &&
+               !std::isnan(ups_data_.battery.charge_low_setting) && !std::isnan(ups_data_.battery.charge_low)) {
+      // Differenz beider Register. Fehlt eines der beiden, bleibt die Entity ohne
+      // Wert -- eine Differenz gegen einen unbekannten Summanden waere eine
+      // erfundene Messung.
+      value = ups_data_.battery.charge_low_setting - ups_data_.battery.charge_low;
     } else if (type == sensor_type::BATTERY_RUNTIME_LOW && !std::isnan(ups_data_.battery.runtime_low)) {
       value = ups_data_.battery.runtime_low;
     } else if (type == sensor_type::UPS_REALPOWER_NOMINAL && !std::isnan(ups_data_.power.realpower_nominal)) {
