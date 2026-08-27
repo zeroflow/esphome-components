@@ -85,6 +85,14 @@ class EatonProtocol : public UpsProtocolBase {
   static const uint8_t BEEPER_STATUS_REPORT_ID = 0x1f;           // Beeper status
   static const uint8_t CAPACITY_LIMIT_SETTING_REPORT_ID = 0x22;  // Remaining capacity limit setting
 
+  // ACHTUNG: Dieser Block stammt urspruenglich aus NUT-Debug-Logs und ist an mehreren
+  // Stellen nachweislich falsch bzw. unvollstaendig -- siehe
+  // docs/nut-variablen-abgleich.md, Abschnitt "Deskriptor-Abgleich": Reports 0x0B,
+  // 0x0D, 0x0F, 0x11, 0x16 fehlen hier komplett; 0xfd (UPS.System.USB.Mode),
+  // iReferenceNumber, ConverterType und OverallAlarm.Code stehen laut echtem
+  // Geraetedeskriptor so nicht; die Offsets zu 0x07/0x0c weichen vom tatsaechlich
+  // gelesenen Code ab. Vor jeder Implementierung eines neuen Reports (z.B. 0x0C /
+  // Outlets) erst gegen den echten Deskriptor pruefen, nicht gegen diesen Kommentar.
   // Path: UPS.PowerSummary.PresentStatus.ACPresent, Type: Feature, ReportID: 0x01, Offset: 0, Size: 1
   // Path: UPS.PowerSummary.PresentStatus.BelowRemainingCapacityLimit, Type: Feature, ReportID: 0x01, Offset: 1, Size: 1,
   // Path: UPS.PowerSummary.PresentStatus.Charging, Type: Feature, ReportID: 0x01, Offset: 2, Size: 1
