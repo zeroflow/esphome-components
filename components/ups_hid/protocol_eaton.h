@@ -197,7 +197,9 @@ class EatonProtocol : public UpsProtocolBase {
   void parse_capacity_limit_setting_report(const HidReport &report, UpsData &data);
   void parse_delay_shutdown_report(const HidReport &report, UpsData &data);
   void parse_delay_start_report(const HidReport &report, UpsData &data);
-  void parse_battery_static_capacity_report(const HidReport &report, UpsData &data);
+  // TODO(0x0C): parse_battery_static_capacity_report() war hier deklariert, aber nie
+  // definiert oder aufgerufen (siehe docs/nut-variablen-abgleich.md). Erst mit
+  // Implementierung von Report 0x0C wieder hinzufuegen.
   void parse_output_voltage_report(const HidReport &report, UpsData &data);
   void parse_device_information_report(const HidReport &repor, UpsData &data);
   void parse_config_voltage_report(const HidReport &report, UpsData &data);
