@@ -982,7 +982,7 @@ void EatonProtocol::parse_delay_shutdown_report(const HidReport &report, UpsData
     return;
   }
 
-  ESP_LOG_BUFFER_HEXDUMP(EATON_TAG, report.data.data(), sizeof(report.data), ESP_LOG_DEBUG);
+  ESP_LOG_BUFFER_HEXDUMP(EATON_TAG, report.data.data(), report.data.size(), ESP_LOG_DEBUG);
 
   // Path: UPS.PowerSummary.DelayBeforeShutdown, Type: Feature, ReportID: 0x09, Offset: 0, Size: 32
 
@@ -1007,7 +1007,7 @@ void EatonProtocol::parse_delay_start_report(const HidReport &report, UpsData &d
     return;
   }
 
-  ESP_LOG_BUFFER_HEXDUMP(EATON_TAG, report.data.data(), sizeof(report.data), ESP_LOG_DEBUG);
+  ESP_LOG_BUFFER_HEXDUMP(EATON_TAG, report.data.data(), report.data.size(), ESP_LOG_DEBUG);
 
   // Path: UPS.PowerSummary.DelayBeforeStartup, Type: Feature, ReportID: 0x0a, Offset: 0, Size: 32
 
