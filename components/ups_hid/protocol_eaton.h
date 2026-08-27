@@ -208,8 +208,8 @@ class EatonProtocol : public UpsProtocolBase {
   void parse_input_transfer_low_report(const HidReport &report, UpsData &data);
   void parse_beeper_status_report(const HidReport &report, UpsData &data);
 
-  // Missing dynamic values from NUT analysis
-  void read_missing_dynamic_values(UpsData &data);
+  // read_missing_dynamic_values() entfernt -- siehe protocol_eaton.cpp und
+  // docs/nut-variablen-abgleich.md fuer die Begruendung (falsche Timer-Ableitung).
 
   // Retrieve device information strings
   bool read_usb_descriptor(uint8_t index, std::string &string, const std::string &info);

@@ -1134,39 +1134,12 @@ void EatonProtocol::parse_overload_report(const HidReport &report, UpsData &data
   }
 }
 */
-void EatonProtocol::read_missing_dynamic_values(UpsData &data) {
-  ESP_LOGD(EATON_TAG, "Reading Eaton missing dynamic values from NUT analysis...");
-
-
-
-  // 3. Battery runtime low threshold is already available in existing Report 0x08
-  // It's at offset 24 and already parsed in parse_battery_runtime_report
-  // Just need to extract it properly
-
-  // 4. Try to read manufacturing date (based on NUT: UPS.PowerSummary.iOEMInformation)
-  // Eaton manufacturing date might be in reports 0x04, 0x05, or similar to APC reports
-  /*std::vector<uint8_t> mfr_date_reports = {0x04, 0x05, 0x06, 0x19, 0x1c, 0x1d, 0x1e, 0x1f, 0x20};
-  for (uint8_t report_id : mfr_date_reports) {
-    HidReport mfr_date_report;
-    if (read_hid_report(report_id, mfr_date_report)) {
-      parse_manufacturing_date_report(mfr_date_report, data);
-      break; // Found manufacturing date, stop trying other reports
-    }
-  }*/
-
-  // 5. Set static/derived values based on NUT behavior
-  data.test.ups_test_result = test::RESULT_NO_TEST;  // Default test result
-
-  // NOTE: battery_status is now properly set based on charging state in parse_present_status_report
-
-  // 5. Timer values represent active countdown (negative when no countdown active)
-  // NUT shows: ups.timer.shutdown: -60, ups.timer.start: -60
-  data.test.timer_shutdown = -data.config.delay_shutdown;  // Negative indicates no active countdown
-  data.test.timer_start = -data.config.delay_start;        // Negative indicates no active countdown
-  data.test.timer_reboot = defaults::REBOOT_TIMER_DEFAULT;  // Eaton doesn't have separate reboot timer, use default
-
-  ESP_LOGD(EATON_TAG, "Completed reading Eaton missing dynamic values");
-}
+// read_missing_dynamic_values() wurde entfernt: unaufgerufener toter Code, dessen
+// Timer-Ableitung (-delay_shutdown / -delay_start) bei den hier konfigurierten
+// Verzoegerungen ohnehin einen falschen Wert (-20 bzw. -30 statt der NUT-Konvention
+// -1 fuer "kein Countdown aktiv") geliefert haette. Siehe
+// docs/nut-variablen-abgleich.md, Abschnitt zu ups.timer.shutdown/ups.timer.start,
+// fuer die vollstaendige Begruendung, bevor hier wieder etwas angeschlossen wird.
 
 void EatonProtocol::parse_battery_capacity_report(const HidReport &report, UpsData &data) {
   if (report.data.size() < 2) {
