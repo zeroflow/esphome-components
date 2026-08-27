@@ -2718,11 +2718,9 @@ bool UpsHidComponent::is_low_battery() const {
 
 bool UpsHidComponent::is_charging() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Charging when online AND battery level is not 100%
-  return ups_data_.power.input_voltage_valid() && 
-         ups_data_.battery.is_valid() && 
-         !std::isnan(ups_data_.battery.level) && 
-         ups_data_.battery.level < 100.0f;
+  // Dieselbe Quelle wie der binary_sensor "charging" verwenden (siehe update(),
+  // binary_sensor_type::CHARGING), damit beide nie auseinanderlaufen.
+  return ups_data_.battery.status == battery_status::CHARGING;
 }
 
 bool UpsHidComponent::has_fault() const {
