@@ -1674,20 +1674,24 @@ bool EatonProtocol::set_start_delay(int seconds) {
     return false;
   }
 
-  // APC uses report 0x40 for reboot/start delay
-  // Format: Report ID 0x40, 1 byte seconds value (limited to 255 seconds)
-  uint8_t delay_data[1];
-  delay_data[0] = std::min(seconds, 255);  // Limit to 255 for single byte
+  // Format: Report ID 0x0a, 4 bytes little-endian seconds value (wie set_shutdown_delay())
+  uint8_t delay_data[5] = {
+    DELAY_START_REPORT_ID,
+    static_cast<uint8_t>(seconds & 0xFF),
+    static_cast<uint8_t>((seconds >> 8) & 0xFF),
+    static_cast<uint8_t>((seconds >> 16) & 0xFF),
+    static_cast<uint8_t>((seconds >> 24) & 0xFF)
+  };
 
-  ESP_LOGD(EATON_TAG, "Writing start delay: Report 0x%02X, Value: %d (0x%02X)",
-           DELAY_START_REPORT_ID, delay_data[0], delay_data[0]);
+  ESP_LOGD(EATON_TAG, "Writing start delay: Report 0x%02X, Value: %d (0x%02X 0x%02X 0x%02X 0x%02X)",
+           DELAY_START_REPORT_ID, seconds, delay_data[1], delay_data[2], delay_data[3], delay_data[4]);
 
   // Attempt SET_REPORT via control transfer
   esp_err_t ret = parent_->hid_set_report(HID_REPORT_TYPE_FEATURE, DELAY_START_REPORT_ID,
-                                         delay_data, 1, parent_->get_protocol_timeout());
+                                         delay_data, sizeof(delay_data), parent_->get_protocol_timeout());
 
   if (ret == ESP_OK) {
-    ESP_LOGI(EATON_TAG, "Start delay set successfully to %d seconds", delay_data[0]);
+    ESP_LOGI(EATON_TAG, "Start delay set successfully to %d seconds", seconds);
     return true;
   } else if (ret == ESP_ERR_NOT_SUPPORTED) {
     ESP_LOGW(EATON_TAG, "Device does not support delay configuration (INPUT-ONLY device)");
