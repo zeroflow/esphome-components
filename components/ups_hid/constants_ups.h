@@ -429,6 +429,17 @@ namespace sensor_type {
     // fuer die Wirkung am USV-Ende, nicht fuer die Stack-Wirkung am ESP32-Ende (siehe
     // ups_hid.h, Kommentar am Schalter). Ihr bestehender Zaehler USB_RECOVERY_CYCLES
     // bleibt unveraendert als Bestandsentity erhalten.
+    //
+    // T10 (Plan 260829-d71, Aufgabe 10): jetzt DOCH ein eigener Zaehler. Stufe 3 ist seit
+    // Aufgabe 5b die einzige Stufe, die den verklemmten EP0-Transfer ohne Neustart
+    // raeumen soll -- ohne DIAG-01-Gegenstueck waere ein Scheitern dort unsichtbar, genau
+    // die Luecke, die die einkanalige Beobachtbarkeit dieses Projekts nicht vertraegt
+    // (.claude/CLAUDE.md). Der interne Zaehler existiert bereits: recovery_stage_begin()/
+    // _end() fuehren recovery_[PORT_POWER_CYCLE] wie fuer jede andere Stufe auch (Beleg:
+    // die Logzeile "Anlaeufe je Stufe seit dem letzten Erfolg: 1=%u 2=%u 3=%u" liest
+    // recovery_[3] direkt, ups_hid.cpp maybe_start_reboot()) -- dies ist nur die
+    // Entity-Bindung, kein neuer Zaehler.
+    static constexpr const char* RECOVERY_ERRORS_STAGE3 = "recovery_errors_stage3";
     static constexpr const char* RECOVERY_ERRORS_STAGE4 = "recovery_errors_stage4";
     // V4 (Ausfall 2026-08-29): wie lange ist Stufe 4 noch durch das 24-h-Fenster
     // gesperrt? Am 29.08. stand "USB Recovery Given Up" 61 Minuten lang auf ON, ohne

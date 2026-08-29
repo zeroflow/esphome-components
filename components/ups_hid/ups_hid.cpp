@@ -2320,13 +2320,28 @@ void UpsHidComponent::publish_diagnostics() {
   publish(sensor_type::USB_RECOVERY_REBOOTS, static_cast<float>(reboot_budget_.total));
 
   // Fehlerzaehler je Erholungsstufe (DIAG-01): an welcher Stufe die Leiter haengenbleibt,
-  // war bisher nur aus dem Boot-Log zu lesen, das ein Neustart loescht. Stufe 3 fehlt
-  // hier bewusst -- sie wird auf dieser Hardware gar nicht gebaut (siehe
-  // RECOVERY_ERRORS_STAGE4-Kommentar in constants_ups.h).
+  // war bisher nur aus dem Boot-Log zu lesen, das ein Neustart loescht. Stufe 3 fehlte
+  // hier bis Plan 260829-d71 bewusst -- sie wurde auf dieser Hardware gar nicht gebaut.
+  // Seit Aufgabe 5b (Commit 1da7663) ist sie die einzige Stufe, die den verklemmten
+  // EP0-Transfer ohne Neustart raeumen soll, und traegt deshalb (Aufgabe 10) denselben
+  // Zaehler wie die anderen drei -- kein neuer Zaehler, get_recovery_total_attempts()
+  // liest recovery_[PORT_POWER_CYCLE], das recovery_stage_begin()/_end() schon seit
+  // Einfuehrung der Stufe fuehren (siehe RECOVERY_ERRORS_STAGE3-Kommentar in
+  // constants_ups.h).
+  //
+  // Bewusst nicht hinter #if UPS_HID_ENABLE_PORT_POWER_CYCLE: ihr Geschwister
+  // USB_RECOVERY_CYCLES (unten) ist es auch nicht und bleibt auf einem Build ohne die
+  // Stufe als "Bestandsentity" bei 0 stehen -- ein guter, ehrlicher Zustand ("diese
+  // Stufe lief nie"), kein Fehler. Ein Guard hier waere zudem unnoetig: recovery_[] ist
+  // ein fester Array ueber alle Stufen und get_recovery_total_attempts() liest ihn
+  // unbedingt; ohne den Schalter bliebe recovery_[PORT_POWER_CYCLE] einfach immer 0, weil
+  // nichts recovery_stage_begin() fuer diese Stufe je ruft.
   publish(sensor_type::RECOVERY_ERRORS_STAGE1,
           static_cast<float>(get_recovery_total_attempts(RecoveryStage::REDETECT_PROTOCOL)));
   publish(sensor_type::RECOVERY_ERRORS_STAGE2,
           static_cast<float>(get_recovery_total_attempts(RecoveryStage::REOPEN_DEVICE)));
+  publish(sensor_type::RECOVERY_ERRORS_STAGE3,
+          static_cast<float>(get_recovery_total_attempts(RecoveryStage::PORT_POWER_CYCLE)));
   publish(sensor_type::RECOVERY_ERRORS_STAGE4,
           static_cast<float>(get_recovery_total_attempts(RecoveryStage::REBOOT)));
 #endif  // USE_SENSOR
@@ -2444,11 +2459,16 @@ PayloadGroup klassifiziere_sensor(const std::string &type) {
   // Gruppe D: lief am 29.08. richtig und darf durch diese Aenderung nicht verstummen.
   // REBOOT_WINDOW_REMAINING (V4, Aufgabe 4) steht hier aus demselben Grund: sie wird
   // gerade im Ausfall gebraucht und darf nicht mit den Nutzdaten-Entities veralten.
+  // RECOVERY_ERRORS_STAGE3 (Aufgabe 10) gehoert bewusst hierher und nicht in die Vorgabe
+  // Messwert: sie ist wie ihre drei Geschwister eine Diagnose-Entity, die gerade im
+  // Ausfall den Befund traegt, an welcher Stufe die Leiter haengt -- die Vorgabe "nicht
+  // eingetragen = Messwert" wuerde sie sonst ausgerechnet dann veralten lassen, wenn sie
+  // gebraucht wird.
   if (type == sensor_type::SECONDS_SINCE_LAST_READ || type == sensor_type::USB_DEVICES ||
       type == sensor_type::FREE_HEAP_INTERNAL || type == sensor_type::USB_RECOVERY_CYCLES ||
       type == sensor_type::USB_RECOVERY_REBOOTS || type == sensor_type::RECOVERY_ERRORS_STAGE1 ||
-      type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE4 ||
-      type == sensor_type::REBOOT_WINDOW_REMAINING) {
+      type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE3 ||
+      type == sensor_type::RECOVERY_ERRORS_STAGE4 || type == sensor_type::REBOOT_WINDOW_REMAINING) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;

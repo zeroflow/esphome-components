@@ -223,7 +223,12 @@ SENSOR_TYPES = {
     # nicht gebaut". Diese Praemisse gilt seit Plan 260829-d71, Aufgabe 5b (Commit
     # 1da7663, UPS_HID_ENABLE_PORT_POWER_CYCLE=1) nicht mehr -- M1 (VBUS bleibt konstant
     # 4,8 V) galt immer nur fuer die Wirkung am USV-Ende, nicht fuer die Stack-Wirkung am
-    # ESP32-Ende, siehe ups_hid.h, Kommentar am Schalter.
+    # ESP32-Ende, siehe ups_hid.h, Kommentar am Schalter. T10 (Aufgabe 10) traegt sie
+    # deshalb jetzt nach, gleiche Vorgaben wie stage2/stage4.
+    "recovery_errors_stage3": {
+        "state_class": STATE_CLASS_TOTAL_INCREASING,
+        "accuracy_decimals": 0,
+    },
     "recovery_errors_stage4": {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
