@@ -452,6 +452,16 @@ namespace text_sensor_type {
     static constexpr const char* LAST_RECOVERY_REASON = "last_recovery_reason";
 }
 
+// ==================== Veraltungsmarke der Nutzdaten-Entities (V1) ====================
+// sensor kennt mit NAN bereits einen "nicht feststellbar"-Wert (publish_diagnostics()
+// nutzt ihn), text_sensor nicht -- ein leerer String saehe in der HA-Historie wie
+// "nichts gemeldet" aus statt wie ein Befund. Eine einzige Marke statt vieler
+// Freitexte, damit eine Automatisierung sie erkennen kann. Siehe
+// UpsHidComponent::publish_payload_staleness().
+namespace payload_staleness {
+    static constexpr const char* STALE_TEXT_MARKER = "veraltet";
+}
+
 // ==================== USB Connection Reasons ====================
 // Grund des aktuellen USB-Zustands, im Klartext. Wird als text_sensor
 // "usb_state" veroeffentlicht -- auch und gerade dann, wenn KEINE Verbindung

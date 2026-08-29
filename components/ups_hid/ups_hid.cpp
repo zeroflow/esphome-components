@@ -71,6 +71,12 @@ void UpsHidComponent::update() {
   publish_diagnostics();
   publish_recovery_state();
 
+  // V1 (Ausfall 2026-08-29): im selben unbedingten Block wie die drei publish_* oben
+  // und aus demselben Grund -- das ist genau der fehlende zweite Aufrufpfad, der die
+  // Nutzdaten-Entities bei ausbleibendem Lesezyklus veraltet, waehrend update_sensors()
+  // nur im Erfolgszweig laeuft.
+  publish_payload_staleness();
+
   // Erst nach dem Veroeffentlichen erhoehen: so zeigt die Entity im Normalbetrieb
   // stabil 0 und aendert sich nicht bei jedem Poll. Die Erhoehung steht bewusst vor
   // allen Ruecksprungpunkten, damit sie auch den Zweig "Transport getrennt" erfasst --
@@ -79,7 +85,7 @@ void UpsHidComponent::update() {
 
   // Ab hier laeuft die Uhr. Alles, was dieser Durchlauf noch am USB-Bus tut -- Lesen,
   // Ersterkennung, Erkennungsscheiben, Timerabfrage --, teilt sich
-  // timing::LOOP_BUDGET_MS. Die Klammer steht bewusst *hinter* den drei publish_*:
+  // timing::LOOP_BUDGET_MS. Die Klammer steht bewusst *hinter* den vier publish_*:
   // die veroeffentlichen das Ergebnis des vorigen Durchlaufs, einschliesslich seines
   // Abbruchmerkers, und ihn vorher zu loeschen hiesse, ihn nie zu zeigen.
   LoopBudget budget(this, LoopBudget::Art::LESEZYKLUS);
@@ -2234,6 +2240,142 @@ void UpsHidComponent::publish_diagnostics() {
   }
 #endif  // USE_TEXT_SENSOR
 }
+
+namespace {
+
+// V1 (Ausfall 2026-08-29): die Klassifikationstabelle fuer
+// UpsHidComponent::publish_payload_staleness(). sensors_/binary_sensors_/text_sensors_
+// tragen Nutzdaten- UND Diagnose-Entities in derselben Registry, und die
+// Diagnose-Entities waren am 29.08. die einzige korrekte Meldung -- ein pauschaler
+// Durchlauf ueber die Registries haette sie stummgeschaltet. Deshalb je Entity-Art eine
+// ausdrueckliche Zuordnung statt einer Iteration ohne Unterscheidung.
+//
+// Vorgabe: alles, was hier nicht ausdruecklich genannt ist, ist Gruppe M (Messwerte,
+// werden ungueltig). Ein neuer Typ muss also bewusst ausgenommen werden, nicht bewusst
+// aufgenommen -- ein vergessener Eintrag soll in die sichere Richtung irren.
+//
+// Vorwaertsdeklariert, Koerper mit den einzelnen Typnamen stehen hinter
+// publish_payload_staleness() -- so bleibt diese Definitionsstelle als Ganzes lesbar,
+// ohne dass die lange Namensliste dazwischen steht.
+enum class PayloadGroup : uint8_t { MESSWERT, IDENTITAET, DIAGNOSE };
+PayloadGroup klassifiziere_sensor(const std::string &type);
+PayloadGroup klassifiziere_binary_sensor(const std::string &type);
+PayloadGroup klassifiziere_text_sensor(const std::string &type);
+
+}  // namespace
+
+void UpsHidComponent::publish_payload_staleness() {
+  // Flankengesteuert, nicht je Poll: ups_data_fresh() bleibt fuer die gesamte Dauer
+  // eines Ausfalls durchgehend false. Ohne die Flanke schriebe dieser Pfad alle 10 s
+  // einen unbekannten Wert in den Recorder -- der Ausfall soll eine Kante in der
+  // Historie sein, kein Rauschen. Nicht is_connected() ergaenzen und nicht die
+  // strengere NUT-Fassung nachbauen: am 29.08. blieb conn=1 durchgehend true, ein
+  // Kriterium, das an der Verbindung haengt, haette diesen Ausfall genau verfehlt
+  // (siehe ups_data_fresh() oben).
+  if (ups_data_fresh()) {
+    // Nichts zu veroeffentlichen: die echten Werte kommen beim naechsten geglueckten
+    // Lesezyklus ohnehin ueber update_sensors() zurueck. Nur die Flanke faellt, damit
+    // ein erneuter Ausfall wieder als Kante erscheint statt als Fortsetzung dieser.
+    payload_stale_published_ = false;
+    return;
+  }
+  if (payload_stale_published_) {
+    return;
+  }
+  payload_stale_published_ = true;
+
+  ESP_LOGW(TAG, "Nutzdaten-Entities veralten: kein gueltiger Lesezyklus seit %us",
+           static_cast<unsigned>(millis_since_last_read() / 1000));
+
+#ifdef USE_SENSOR
+  // Invalidierungswert wie publish_diagnostics() ihn fuer "nicht feststellbar" bereits
+  // nutzt -- NAN sieht in der Historie nicht wie ein gemessener Wert aus.
+  for (auto &eintrag : sensors_) {
+    if (eintrag.second == nullptr || klassifiziere_sensor(eintrag.first) != PayloadGroup::MESSWERT) {
+      continue;
+    }
+    eintrag.second->publish_state(NAN);
+  }
+#endif
+
+#ifdef USE_TEXT_SENSOR
+  // Nur bei Aenderung senden, dasselbe Muster wie publish_recovery_state(): die Marke
+  // bewegt sich innerhalb eines Ausfalls nicht.
+  const std::string marke(payload_staleness::STALE_TEXT_MARKER);
+  for (auto &eintrag : text_sensors_) {
+    if (eintrag.second == nullptr || klassifiziere_text_sensor(eintrag.first) != PayloadGroup::MESSWERT) {
+      continue;
+    }
+    if (!eintrag.second->has_state() || eintrag.second->state != marke) {
+      eintrag.second->publish_state(marke);
+    }
+  }
+#endif
+
+  // binary_sensor bewusst ausgelassen: die Klasse fuehrt einen bool
+  // (binary_sensor.h:33 StatefulEntityBase<bool>, :44 publish_state(bool)) und kennt
+  // keinen unbekannten Zustand -- es gibt keinen Weg, eine Entity dieser Art von hier
+  // aus ungueltig zu machen. Die vier Nutz-Binaersensoren (online, on_battery,
+  // low_battery, charging) behalten deshalb im Ausfall ihren letzten Wert. Das ist die
+  // Grenze der API, kein Versehen; ein Ersatz oder eine Kruecke dafuer ist nicht
+  // freigegeben (siehe docs/hid-robustheit.md, Abschnitt 11, Aufgabe 6 dieses Plans).
+}
+
+namespace {
+
+// Gruppe I: Identitaet und Geraetekonfiguration. Diese Werte beschreiben das Geraet,
+// nicht seinen Moment -- eine Nennspannung wird nicht falsch, weil der Bus haengt, und
+// sie ungueltig zu machen waere Rauschen, kein Befund.
+PayloadGroup klassifiziere_sensor(const std::string &type) {
+  if (type == sensor_type::BATTERY_VOLTAGE_NOMINAL || type == sensor_type::INPUT_VOLTAGE_NOMINAL ||
+      type == sensor_type::OUTPUT_VOLTAGE_NOMINAL || type == sensor_type::INPUT_TRANSFER_LOW ||
+      type == sensor_type::INPUT_TRANSFER_HIGH || type == sensor_type::BATTERY_RUNTIME_LOW ||
+      type == sensor_type::BATTERY_CHARGE_LOW || type == sensor_type::BATTERY_CHARGE_LOW_SETTING ||
+      type == sensor_type::BATTERY_CHARGE_LOW_DELTA || type == sensor_type::UPS_REALPOWER_NOMINAL ||
+      type == sensor_type::UPS_DELAY_SHUTDOWN || type == sensor_type::UPS_DELAY_START ||
+      type == sensor_type::UPS_DELAY_REBOOT) {
+    return PayloadGroup::IDENTITAET;
+  }
+  // Gruppe D: lief am 29.08. richtig und darf durch diese Aenderung nicht verstummen.
+  if (type == sensor_type::SECONDS_SINCE_LAST_READ || type == sensor_type::USB_DEVICES ||
+      type == sensor_type::FREE_HEAP_INTERNAL || type == sensor_type::USB_RECOVERY_CYCLES ||
+      type == sensor_type::USB_RECOVERY_REBOOTS || type == sensor_type::RECOVERY_ERRORS_STAGE1 ||
+      type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE4) {
+    return PayloadGroup::DIAGNOSE;
+  }
+  return PayloadGroup::MESSWERT;
+}
+
+// binary_sensor kennt -- anders als sensor und text_sensor -- keinen unbekannten
+// Zustand (siehe publish_payload_staleness() oben) und wird deshalb nie nach dieser
+// Tabelle invalidiert. Sie bleibt trotzdem stehen: die Vorgabe dieser Aufgabe ist eine
+// Tabelle je Entity-Art, und USB_RECOVERY_GIVEN_UP als Gruppe D festzuhalten ist die
+// einzige Stelle, die diese Absicht fuer binary_sensor ueberhaupt dokumentiert.
+[[maybe_unused]] PayloadGroup klassifiziere_binary_sensor(const std::string &type) {
+  if (type == binary_sensor_type::USB_RECOVERY_GIVEN_UP) {
+    return PayloadGroup::DIAGNOSE;
+  }
+  return PayloadGroup::MESSWERT;
+}
+
+PayloadGroup klassifiziere_text_sensor(const std::string &type) {
+  if (type == text_sensor_type::MODEL || type == text_sensor_type::MANUFACTURER ||
+      type == text_sensor_type::SERIAL_NUMBER || type == text_sensor_type::FIRMWARE_VERSION ||
+      type == text_sensor_type::UPS_BEEPER_STATUS || type == text_sensor_type::INPUT_SENSITIVITY ||
+      type == text_sensor_type::BATTERY_MFR_DATE || type == text_sensor_type::UPS_MFR_DATE ||
+      type == text_sensor_type::BATTERY_TYPE || type == text_sensor_type::UPS_FIRMWARE_AUX) {
+    return PayloadGroup::IDENTITAET;
+  }
+  // Gruppe D: der Protokollname (PROTOCOL) sagt etwas ueber die Erkennung, nicht ueber
+  // den jetzigen Zustand der USV; die uebrigen drei sind bereits Diagnose-Entities.
+  if (type == text_sensor_type::USB_STATE || type == text_sensor_type::LAST_RECOVERY ||
+      type == text_sensor_type::LAST_RECOVERY_REASON || type == text_sensor_type::PROTOCOL) {
+    return PayloadGroup::DIAGNOSE;
+  }
+  return PayloadGroup::MESSWERT;
+}
+
+}  // namespace
 
 void UpsHidComponent::update_sensors() {
   std::lock_guard<std::mutex> lock(data_mutex_);

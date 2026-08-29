@@ -471,7 +471,16 @@ namespace esphome
 
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
-      
+
+      // V1: haelt die Flanke von publish_payload_staleness() fest, damit die
+      // Veraltungsmarke genau einmal je Fehlerserie geschrieben wird, nicht bei jedem
+      // Poll neu -- sonst wuerde ein Ausfall in der Historie wie ein alle 10 s
+      // wiederholtes Rauschen aussehen statt wie die eine Kante, die er ist. Von
+      // recovery_reset() nicht beruehrt: die Flanke haengt an ups_data_fresh(), nicht
+      // an der Erholungsbuchfuehrung, und wird von publish_payload_staleness() selbst
+      // zurueckgesetzt, sobald wieder gelesen wird.
+      bool payload_stale_published_{false};
+
       // Fast polling for timer countdown
       bool fast_polling_mode_{false};
       uint32_t last_timer_poll_{0};
@@ -526,7 +535,14 @@ namespace esphome
       // unbedingt und getrennt von update_sensors(): genau im Ausfall sind das die
       // einzigen Werte, die die Komponente noch liefern kann.
       void publish_diagnostics();
-      
+
+      // V1 (Ausfall 2026-08-29): das Gegenstueck zu publish_diagnostics() fuer die
+      // Nutzdaten-Entities. update_sensors() hat nur zwei Aufrufstellen, beide im
+      // Erfolgszweig -- diese Methode ist der fehlende unbedingte Pfad, der sie bei
+      // ausbleibendem Lesezyklus veraltet, waehrend die Diagnose-Entities unberuehrt
+      // weitermelden. Flankengesteuert ueber payload_stale_published_, nicht je Poll.
+      void publish_payload_staleness();
+
       // Timer polling methods
       void check_and_update_timers();
       bool has_active_timers() const;
