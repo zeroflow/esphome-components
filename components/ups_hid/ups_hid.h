@@ -69,18 +69,73 @@ namespace esphome
     class IUsbTransport;
 
     // Kompilierzeit-Schalter fuer Erholungsstufe 3 (Root-Port stromlos schalten).
-    // Default AUS: Messung M1 hat bewiesen, dass der USB-Root-Port auf der
-    // Zielhardware (Waveshare ESP32-S3-ETH) nicht stromlos schaltbar ist -- VBUS
-    // bleibt laut Messung konstant bei 4,8 V (docs/hid-robustheit/pruefung-v3-
-    // portpower.md). Die Stufe ist auf dieser Hardware nicht "deaktiviert", sondern
-    // nicht baubar, weil wirkungslos (D-03).
     //
-    // Fuer eine kuenftige Platine mit schaltbarem VBUS: diese eine Zeile auf 1
-    // setzen. Kein YAML-Schluessel dafuer -- ein Laufzeit-Schalter mit Default false
-    // erfuellt "kann nicht versehentlich scharf geschaltet werden" nur dem
-    // Buchstaben nach, ein nicht gebauter Pfad hart (D-01).
+    // V5 (Plan 260829-d71, T5B): seit hier AN. Zwischen 2026-08-23 und 2026-08-29 stand
+    // an dieser Stelle "nicht deaktiviert, sondern nicht baubar, weil wirkungslos" --
+    // dieser Satz war eine Verwechslung, keine Messung, und genau er hat gefehlt, als
+    // Stufe 4 durch das 24-h-Fenster gesperrt war und die Leiter am 29.08. 65 Minuten
+    // lang bei 1-2-4 statt 1-2-3-4 stehenblieb.
+    //
+    // Stufe 3 hat ZWEI Wirkungen, und die Verwechslung war, beide fuer eine zu halten:
+    //   (1) am USV-Ende: ein echter VBUS-Abfall, der die USV ein Ausstecken erleben
+    //       laesst. Diese Wirkung ist auf dieser Platine tot -- Messung M1, VBUS bleibt
+    //       konstant bei 4,8 V (docs/hid-robustheit/pruefung-v3-portpower.md). Dafuer
+    //       wurde der Schalter abgeschaltet, und darin hatte M1 recht.
+    //   (2) am ESP32-Ende: belegt ist, dass die Erkennung strukturell nicht von
+    //       einer externen Spannungsmessung abhaengen kann -- vbusvalid/avalid sind im
+    //       Host-Modus fest auf GPIO_MATRIX_CONST_ONE_INPUT verdrahtet (ESP-IDF 5.5.5,
+    //       usb/usb_phy.c:171-172), der Controller "sieht" also immer gueltiges VBUS
+    //       und die Abwesenheitserkennung haengt ausschliesslich am eigenen
+    //       Portregister. Dass das Loeschen von HPRT.prtpwr den Host-Controller das
+    //       Geraet daraufhin zuverlaessig als weg ansehen laesst, ist *abgeleitet*,
+    //       nicht gemessen -- Beleg ist ein Treiberkommentar (hcd_dwc.c:1233), nicht
+    //       das Datenblatt, und die Stufe ist auf dieser Hardware nie gelaufen. Laeuft
+    //       das Ereignis, faehrt der Stack EPn_HALT_FLUSH -> EP0_FLUSH -> EP0_DEQUEUE
+    //       -> EP0_CLEAR (usbh.c:743-758) und wirft damit den eingereihten
+    //       Control-Transfer weg, an dem die Stufen 1 und 2 sonst bis zum naechsten
+    //       Neustart haengen (siehe evaluate_recovery() und redetect_protocol_slice()
+    //       -- STAGE1_INFLIGHT_WAIT_MS). Diese Wirkung ist es, die M1 faelschlich mit
+    //       (1) gleichgesetzt und damit fuer erledigt erklaert hat.
+    //   Stufe 3 ist damit nicht "die USV stromlos machen", sondern "den eigenen
+    //   USB-Stack den verklemmten Transfer loslassen lassen" -- die Verkabelung der
+    //   Platine ist fuer (2) ohne Belang.
+    //
+    // Das ausschlaggebende Argument, warum diese Aenderung jetzt und nicht erst nach
+    // A1/A2 kommt: am 29.08. hat ausschliesslich der Neustart des ESP32 geheilt,
+    // waehrend die USV die ganzen 65 Minuten nie Strom verlor und nie angefasst wurde
+    // (nach dem Boot sofort 100 %, 50 min, 230 V -- docs/hid-robustheit/
+    // ausfall-2026-08-29-bericht.md). Der Defekt sass im ESP32-USB-Stack, nicht in der
+    // USV. Eine Massnahme, die genau diesen Stack zuruecksetzt, ohne dafuer neu zu
+    // starten, greift damit den belegten Mechanismus an, nicht eine Vermutung.
+    //
+    // Belegkette: docs/hid-robustheit/pruefung-stufe3-stackwirkung.md -- F1 und F3
+    // belegt (reiner Registerzugriff ohne externe Leitung; die Reihenfolge in
+    // usbh_process() garantiert num_ctrl_xfers_inflight == 0 vor DEV_GONE), F2
+    // strukturell belegt mit einem abgeleiteten Rest (siehe oben).
+    //
+    // Was ungeprueft bleibt und hier nicht groesser gemacht werden darf, als die
+    // Pruefung es hergibt (F4/F5 aus derselben Datei):
+    //   - F4, woertlich: "Kommt das Geraet danach zurueck? ... Aus den lokalen Quellen
+    //     fuer diese Hardware nicht entscheidbar." Der Bus-Reset laeuft ueber die
+    //     Datenleitungen, nicht ueber VBUS -- die USV sollte antworten, aber "sollte"
+    //     ist abgeleitet (Espressifs eigener CI-Test mit derselben
+    //     VBUS-Festverdrahtung, ein anderes Geraet), nicht gemessen. Der Fehlerfall ist
+    //     begrenzt: Timeout -> PortPowerResult::REBOOT_REQUIRED -> Antrag bei Stufe 4,
+    //     also genau der heutige Stand (transport_esp32.cpp, WAIT_NEW_DEV). Schlimmer
+    //     als der Status quo wird es nicht -- genau diese Begrenztheit traegt die
+    //     Freigabe.
+    //   - F5: zwei eigene Panik-Pfade (hub.c:435, hub.c:666) auf Asserts, die in diesem
+    //     Build scharf sind (CONFIG_COMPILER_OPTIMIZATION_ASSERTION_LEVEL=2). Vermieden
+    //     werden sie ausschliesslich durch die Reihenfolge und die Vorbedingungen der
+    //     Zustandsmaschine unten -- die bleibt deshalb Zeile fuer Zeile unveraendert.
+    //   - Diese Stufe ist seit dieser Aenderung an keinem Geraet gelaufen. Nichts davon
+    //     ist gebaut, geflasht oder beobachtet.
+    //
+    // Wer diesen Schalter das naechste Mal liest und versucht ist, ihn mit derselben
+    // Begruendung wie 2026-08-23 wieder abzuschalten ("M1 sagt VBUS faellt nicht"):
+    // M1 gilt unveraendert -- fuer Wirkung (1). Wirkung (2) haengt nicht an M1.
 #ifndef UPS_HID_ENABLE_PORT_POWER_CYCLE
-#define UPS_HID_ENABLE_PORT_POWER_CYCLE 0
+#define UPS_HID_ENABLE_PORT_POWER_CYCLE 1
 #endif
 
     // ==================== Erholung nach einem USB-Ausfall ====================
