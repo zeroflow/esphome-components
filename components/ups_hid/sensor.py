@@ -225,6 +225,17 @@ SENSOR_TYPES = {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
     },
+    # V4 (Ausfall 2026-08-29): wie lange ist Stufe 4 noch durch das 24-h-Fenster
+    # gesperrt (docs/hid-robustheit/ausfall-2026-08-29-bericht.md, Abschnitt 12).
+    # Nicht total_increasing: der Wert faellt bei jedem Poll und springt beim
+    # Fensterablauf zurueck auf REBOOT_WINDOW_MS -- ein monoton steigender state_class
+    # wuerde diesen Sprung als Fehlmessung markieren.
+    "reboot_window_remaining": {
+        "unit": UNIT_SECOND,
+        "device_class": DEVICE_CLASS_DURATION,
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
 }
 
 

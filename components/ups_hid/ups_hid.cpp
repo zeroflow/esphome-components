@@ -2281,6 +2281,19 @@ void UpsHidComponent::publish_diagnostics() {
   const int devices = transport_ ? transport_->device_count() : -1;
   publish(sensor_type::USB_DEVICES, devices < 0 ? NAN : static_cast<float>(devices));
 
+  // V4 (Ausfall 2026-08-29): wie lange ist Stufe 4 noch durch das 24-h-Fenster
+  // gesperrt? update() ruft reboot_window_elapsed_ms() unbedingt in seinem Kopf, vor
+  // diesem Aufruf hier (V3(b)) -- der Wert ist also immer der frisch gerollte. Unten
+  // auf 0 begrenzt, weil elapsed_ms() das Fenster selbst schon bei Ablauf zuruecksetzt
+  // und die Subtraktion sonst nur bei einem Rundungsrest im letzten Sekundenbruchteil
+  // negativ wuerde. Unbedingt veroeffentlicht, auch wenn das Budget gar nicht
+  // erschoepft ist -- dann sagt der Wert, wann der Zaehler ohnehin von vorn anfaengt,
+  // und das ist ebenfalls eine Aussage.
+  const uint32_t fenster_elapsed_ms = reboot_window_elapsed_ms();
+  const uint32_t fenster_rest_ms =
+      fenster_elapsed_ms >= recovery::REBOOT_WINDOW_MS ? 0 : recovery::REBOOT_WINDOW_MS - fenster_elapsed_ms;
+  publish(sensor_type::REBOOT_WINDOW_REMAINING, static_cast<float>(fenster_rest_ms / 1000));
+
   // Messung M6: Stufen von ~300 B je versuchtem Report belegen haengengebliebene
   // Transfers unmittelbar, ein flacher Verlauf widerlegt sie.
 #ifdef USE_ESP32
@@ -2426,10 +2439,13 @@ PayloadGroup klassifiziere_sensor(const std::string &type) {
     return PayloadGroup::IDENTITAET;
   }
   // Gruppe D: lief am 29.08. richtig und darf durch diese Aenderung nicht verstummen.
+  // REBOOT_WINDOW_REMAINING (V4, Aufgabe 4) steht hier aus demselben Grund: sie wird
+  // gerade im Ausfall gebraucht und darf nicht mit den Nutzdaten-Entities veralten.
   if (type == sensor_type::SECONDS_SINCE_LAST_READ || type == sensor_type::USB_DEVICES ||
       type == sensor_type::FREE_HEAP_INTERNAL || type == sensor_type::USB_RECOVERY_CYCLES ||
       type == sensor_type::USB_RECOVERY_REBOOTS || type == sensor_type::RECOVERY_ERRORS_STAGE1 ||
-      type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE4) {
+      type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE4 ||
+      type == sensor_type::REBOOT_WINDOW_REMAINING) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;

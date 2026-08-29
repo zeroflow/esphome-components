@@ -427,6 +427,13 @@ namespace sensor_type {
     // ups_hid.h). Ihr bestehender Zaehler USB_RECOVERY_CYCLES bleibt als Bestandsentity
     // erhalten, bekommt aber kein DIAG-01-Gegenstueck.
     static constexpr const char* RECOVERY_ERRORS_STAGE4 = "recovery_errors_stage4";
+    // V4 (Ausfall 2026-08-29): wie lange ist Stufe 4 noch durch das 24-h-Fenster
+    // gesperrt? Am 29.08. stand "USB Recovery Given Up" 61 Minuten lang auf ON, ohne
+    // dass irgendwo sichtbar war, wann sich das von selbst wieder loest -- diese
+    // Entity schliesst genau diese Luecke. Aus publish_diagnostics() veroeffentlicht,
+    // nicht aus update_sensors(): sie wird gerade im Ausfall gebraucht, wo
+    // update_sensors() nie laeuft.
+    static constexpr const char* REBOOT_WINDOW_REMAINING = "reboot_window_remaining";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================
