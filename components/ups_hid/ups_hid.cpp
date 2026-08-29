@@ -68,6 +68,17 @@ void UpsHidComponent::update() {
   // Zuerst und bedingungslos: der USB-Zustand ist gerade dann die einzige
   // Information, wenn unten sofort abgebrochen wird.
   publish_usb_state();
+
+  // V3(b) (Ausfall 2026-08-29): das 24-h-Fenster bisher nur ausgewertet, wenn
+  // maybe_start_reboot() ueberhaupt erreicht wurde (hinter dessen eigenem
+  // Ausloeser-Check) -- im gesunden Betrieb rollte es nie weiter, egal wie viel
+  // Laufzeit verging. Vor publish_diagnostics(), damit Aufgabe 4 den frisch
+  // gerollten Wert veroeffentlicht, nicht den vom vorigen Durchlauf. Billig: der
+  // einzige Schreibpfad liegt im Ablaufzweig von reboot_window_elapsed_ms() und
+  // greift nur, wenn dort ueberhaupt etwas ungleich null steht -- hoechstens einmal
+  // je 24 h Laufzeit, nicht bei jedem Poll.
+  reboot_window_elapsed_ms();
+
   publish_diagnostics();
   publish_recovery_state();
 
@@ -880,6 +891,32 @@ uint32_t UpsHidComponent::reboot_window_elapsed_ms() {
   return 0;
 }
 
+void UpsHidComponent::on_safe_shutdown() {
+  // V3(a) (Ausfall 2026-08-29): window_ms wurde bisher ausschliesslich vom
+  // Stufe-4-Buchungspfad geschrieben (maybe_start_reboot()) -- jeder andere geordnete
+  // Neustart (OTA, Neustart-Knopf) verwarf die aufgelaufene Fensterlaufzeit
+  // stillschweigend, seit_basis fing bei 0 wieder an. Mitschnitt: das Fenster stand
+  // 60 h 05 min durchgehend geschlossen, weil die vielen OTA-Flashes der Phase 02 die
+  // dazwischen aufgelaufene Laufzeit jeweils vernichtet haben.
+  //
+  // Doppelbuchung ausgeschlossen: hat der Stufe-4-Buchungspfad in diesem Prozess
+  // bereits gebucht (window_ms_gebucht_), kehrt dieser Hook frueh zurueck -- sonst
+  // schriebe er dieselbe Laufzeit ein zweites Mal, und das Fenster liefe nach jedem
+  // automatischen Neustart zu frueh ab. Genau die Bootschleife, gegen die es gebaut ist.
+  if (window_ms_gebucht_) {
+    return;
+  }
+
+  // reboot_window_elapsed_ms() benutzen statt einer eigenen Rechnung: sie rollt das
+  // Fenster bei Ablauf korrekt weiter, setzt window_count zurueck und faengt den
+  // Ueberlauf ab. Eine zweite Rechnung daneben wuerde genau daran vorbeilaufen.
+  reboot_budget_.window_ms = reboot_window_elapsed_ms();
+
+  // Sofort schreiben: ein verzoegerter Preferences-Sync ueberlebt den unmittelbar
+  // folgenden Neustart nicht (siehe persist_reboot_budget()).
+  persist_reboot_budget(reboot_budget_, true);
+}
+
 bool UpsHidComponent::reboot_budget_allows(const char **grund) {
   // Zuerst das Fenster fortschreiben: alles Weitere liest daraus.
   reboot_window_elapsed_ms();
@@ -1160,6 +1197,13 @@ void UpsHidComponent::maybe_start_reboot() {
     return;
   }
   reboot_budget_ = neu;
+  // V3: window_ms ist fuer diesen Neustart bereits gebucht. App.safe_reboot() unten
+  // ruft run_safe_shutdown_hooks() und damit auch on_safe_shutdown() dieser
+  // Komponente -- ohne diese Sperre schriebe der Hook dieselbe Laufzeit ein zweites
+  // Mal, und das Fenster liefe nach jedem automatischen Neustart zu frueh ab. Bleibt
+  // bis zum naechsten Boot stehen (RAM, kein NVS-Feld): App.safe_reboot() kehrt nicht
+  // zurueck, ein zweiter Aufruf in diesem Prozess ist ausgeschlossen.
+  window_ms_gebucht_ = true;
   recovery_stage_begin(RecoveryStage::REBOOT);
 
   // ---- Beweissicherung ----

@@ -185,6 +185,14 @@ namespace esphome
       void dump_config() override;
       float get_setup_priority() const override { return setup_priority::DATA; }
 
+      // V3 (Ausfall 2026-08-29): traegt die aufgelaufene Fensterzeit ueber jeden
+      // geordneten Neustart. Laeuft nur ueber App.safe_reboot()
+      // (core/application.cpp) -- das deckt OTA (ota_esphome.cpp) und den
+      // Neustart-Knopf (restart_button.cpp) ab, nicht aber Stromausfall, Reset-Taster
+      // oder eine Watchdog-Panik. Siehe window_ms_gebucht_ unten fuer die
+      // Doppelbuchungssperre gegen den Stufe-4-Buchungspfad.
+      void on_safe_shutdown() override;
+
       // Configuration setters with validation
       void set_simulation_mode(bool simulation_mode) { simulation_mode_ = simulation_mode; }
 
@@ -471,6 +479,13 @@ namespace esphome
       // millis(), ab dem die Laufzeit dieses Boots auf das 24-h-Fenster zaehlt. Beim Boot
       // 0, nach einem Fensterwechsel der Zeitpunkt des Wechsels.
       uint32_t reboot_window_base_ms_{0};
+      // V3: verhindert die Doppelbuchung von window_ms zwischen dem Stufe-4-Buchungspfad
+      // (maybe_start_reboot()) und on_safe_shutdown(). Beide koennen im selben Neustart
+      // greifen -- maybe_start_reboot() bucht zuerst und ruft danach App.safe_reboot(),
+      // das wiederum on_safe_shutdown() aller Komponenten ausloest. Bewusst nur im RAM:
+      // App.safe_reboot() kehrt nicht zurueck, ein zweiter Aufruf in diesem Prozess ist
+      // ausgeschlossen, und der naechste Boot soll wieder frisch buchen duerfen.
+      bool window_ms_gebucht_{false};
       // Zuletzt geloggter Ablehnungsgrund der Stufe 4. Ihre Ausloeser bleiben im
       // Dauerausfall wahr, maybe_start_reboot() lehnt also bei jedem Poll erneut ab --
       // ohne diesen Merker stuende dieselbe Zeile alle 10 s im Log. Verglichen wird der
