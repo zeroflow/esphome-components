@@ -78,6 +78,30 @@ namespace recovery {
     // bei einem haengenden EP0-Transfer aus.
     static constexpr uint32_t STAGE2_INFLIGHT_WAIT_MS = 20000;
 
+    // So lange wartet Stufe 1 an ihren beiden Toren (Eintritt in
+    // maybe_start_protocol_redetect(), Fortsetzung in redetect_protocol_slice()) auf
+    // inflight_control() == 0, bevor sie trotz eines noch haengenden Transfers anlaeuft
+    // bzw. weiterlaeuft.
+    //
+    // Ausfall 2026-08-29 (D-V2): 367 Stichproben, streng monoton 4 auf 371, kein
+    // einziger Rueckgang -- diese Vorbedingung ist bei verkeiltem EP0 per Software
+    // unerfuellbar (siehe Stufe 2 oben), und Stufe 1 lief in 65 Minuten null Mal. Anders
+    // als Stufe 2 schliesst Stufe 1 aber kein Geraet: sie baut nur ein Protokollobjekt
+    // neu auf und kann den Close-Assert (assert(num_ctrl_xfers_inflight == 0),
+    // usbh.c:1058) also gar nicht ausloesen. Die Vorbedingung ist fuer sie fachlich
+    // keine -- sie bekommt trotzdem eine Frist statt eines ersatzlosen Wegfalls, weil
+    // D-V2 das ausdruecklich verlangt.
+    //
+    // Wert bewusst gleich STAGE2_INFLIGHT_WAIT_MS: dieselbe Untergrenze gilt (der
+    // laengste noch regulaer unterwegs seiende Transfer, der Lesepfad mit
+    // protocol_timeout, konfiguriert 15 s), und Gleichheit ist der pruefbare Zustand --
+    // die Invariante "jede Stufe, die auf eine Transportbedingung wartet, hat eine
+    // Frist" laesst sich an zwei gleichen Zahlen leichter als eingehalten erkennen als
+    // an zwei verschiedenen. Mit dem Ausloeser bei STAGE1_TRIGGER_INTERVALS (3
+    // Poll-Intervalle) laeuft Stufe 1 damit rund 50 s nach Beginn der Serie an --
+    // weiterhin vor Stufe 2 bei 9 Intervallen.
+    static constexpr uint32_t STAGE1_INFLIGHT_WAIT_MS = 20000;
+
     // Stufe 3 (Root-Port stromlos schalten) laeuft an, wenn so viele Poll-Intervalle
     // ohne einen erfolgreichen Lesezyklus vergangen sind. Bei update_interval: 10s sind
     // das 150 s.

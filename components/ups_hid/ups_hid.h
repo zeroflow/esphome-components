@@ -429,6 +429,14 @@ namespace esphome
       // steht. Wird von recovery_reset() zurueckgesetzt.
       bool redetect_unsupported_logged_{false};
 
+      // V2: millis(), seit wann Stufe 1 an inflight_control() != 0 haengt -- 0 heisst
+      // "noch nicht verschoben". Gesetzt beim ersten Verschieben an einem der beiden
+      // Tore (Eintritt in maybe_start_protocol_redetect(), Fortsetzung in
+      // redetect_protocol_slice()), zurueckgesetzt von recovery_stage_end() und
+      // recovery_reset() -- die Frist gilt je Fehlerserie, nicht je Geraetelaufzeit,
+      // sonst liefe sie nach dem ersten Ausfall nie wieder von vorn an.
+      uint32_t stage1_inflight_wait_since_ms_{0};
+
       // Stufe 2 hat an ihrer Vorbedingung aufgegeben: ein Control-Transfer haengt seit
       // ueber recovery::STAGE2_INFLIGHT_WAIT_MS in der Schwebe, und damit ist ein
       // usb_host_device_close() kein Risiko, sondern ein sicherer Absturz

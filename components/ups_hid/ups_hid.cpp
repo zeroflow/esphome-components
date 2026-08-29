@@ -1332,15 +1332,32 @@ void UpsHidComponent::maybe_start_protocol_redetect() {
     return;
   }
 
-  // Ausloeser 3: kein Control-Transfer in der Schwebe. Ein eingereihter EP0-Transfer
-  // sagt, dass der Bus haengt -- dann ist ein neues Protokollobjekt die falsche
-  // Antwort. Die Pruefung wiederholt sich vor jeder einzelnen Scheibe, siehe
-  // redetect_protocol_slice(); hier faengt sie den Fall ab, bevor ein noch
-  // funktionsfaehiges Protokollobjekt verworfen wird.
+  // Ausloeser 3 (V2, Ausfall 2026-08-29): ein eingereihter EP0-Transfer sagt, dass der
+  // Bus haengt. Anders als bei Stufe 2 ist das fuer Stufe 1 aber keine echte
+  // Vorbedingung -- sie baut nur ein Protokollobjekt neu auf und schliesst kein Geraet,
+  // kann den Close-Assert (assert(num_ctrl_xfers_inflight == 0), usbh.c:1058) also gar
+  // nicht ausloesen. Ohne Frist wartete sie trotzdem fristlos: 367 Stichproben, streng
+  // monoton 4 auf 371, kein einziger Rueckgang, weil inflight_control() bei verkeiltem
+  // EP0 per Software nie wieder auf 0 faellt. STAGE1_INFLIGHT_WAIT_MS begrenzt das
+  // Warten; die Pruefung wiederholt sich vor jeder einzelnen Scheibe in
+  // redetect_protocol_slice() mit derselben Frist und derselben Zeitbasis.
   const int inflight = transport_->inflight_control();
   if (inflight != 0) {
-    ESP_LOGD(TAG, "Erholung Stufe 1 verschoben: %d Control-Transfer(s) noch in der Schwebe", inflight);
-    return;
+    if (stage1_inflight_wait_since_ms_ == 0) {
+      stage1_inflight_wait_since_ms_ = millis();
+    }
+    if ((millis() - stage1_inflight_wait_since_ms_) < recovery::STAGE1_INFLIGHT_WAIT_MS) {
+      ESP_LOGD(TAG, "Erholung Stufe 1 verschoben: %d Control-Transfer(s) noch in der Schwebe", inflight);
+      return;
+    }
+    // Frist abgelaufen: die Stufe laeuft trotz haengendem Transfer an. "Laeuft und
+    // hilft nicht" ist der diagnostisch bessere Zustand als "laeuft nie" -- ihre
+    // eigenen Erkennungsscheiben reihen dabei eigene Control-Transfer ein, die
+    // ebenfalls in Timeouts laufen koennen; das LoopBudget und max_attempts der Stufe
+    // begrenzen den Preis dafuer.
+    ESP_LOGW(TAG, "Erholung Stufe 1 laeuft trotz %d in der Schwebe befindlichen "
+                  "Control-Transfer(n) an -- Frist von %u ms abgelaufen",
+             inflight, static_cast<unsigned>(recovery::STAGE1_INFLIGHT_WAIT_MS));
   }
 
   if (last_good_protocol_name_.empty()) {
@@ -1391,18 +1408,31 @@ void UpsHidComponent::maybe_start_protocol_redetect() {
 bool UpsHidComponent::redetect_protocol_slice() {
   // Vorbedingung vor jeder einzelnen Scheibe, nicht nur einmal je Ausfall: ein
   // eingereihter EP0-Transfer heisst, dass der Bus haengt, und eine weitere Scheibe
-  // wuerde sich nur dahinter einreihen. Ein laufender Durchgang wird dann abgebrochen
-  // statt angehalten -- so greift die Sperrfrist, und die Stufe haengt nicht unbegrenzt
-  // in der Schwebe. Kommt der Transfer nie zurueck, ist ohnehin Stufe 3 die Antwort.
+  // wuerde sich nur dahinter einreihen. Vor Ablauf von STAGE1_INFLIGHT_WAIT_MS wird ein
+  // laufender Durchgang deshalb abgebrochen statt angehalten -- so greift die
+  // Sperrfrist, und die Stufe haengt nicht unbegrenzt in der Schwebe. Dieselbe Frist,
+  // dieselbe Zeitbasis wie am Eintritt in maybe_start_protocol_redetect() (V2): zwei
+  // Fristen an derselben Bedingung waeren genau der Zustand, der den Ausfall vom
+  // 2026-08-29 erzeugt hat.
   if (transport_ && transport_->inflight_control() != 0) {
-    ESP_LOGD(TAG, "Wiederanlauf: %d Control-Transfer(s) in der Schwebe, Durchgang abgebrochen",
-             transport_->inflight_control());
-    if (redetect_protocol_) {
-      redetect_protocol_.reset();
-      redetect_slice_ = 0;
-      recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
+    if (stage1_inflight_wait_since_ms_ == 0) {
+      stage1_inflight_wait_since_ms_ = millis();
     }
-    return false;
+    if ((millis() - stage1_inflight_wait_since_ms_) < recovery::STAGE1_INFLIGHT_WAIT_MS) {
+      ESP_LOGD(TAG, "Wiederanlauf: %d Control-Transfer(s) in der Schwebe, Durchgang abgebrochen",
+               transport_->inflight_control());
+      if (redetect_protocol_) {
+        redetect_protocol_.reset();
+        redetect_slice_ = 0;
+        recovery_stage_end(RecoveryStage::REDETECT_PROTOCOL);
+      }
+      return false;
+    }
+    // Frist abgelaufen: ein laufender Durchgang wird jetzt fortgesetzt statt
+    // abgebrochen, und ein neuer darf trotz des haengenden Transfers beginnen.
+    ESP_LOGW(TAG, "Wiederanlauf: %d Control-Transfer(s) weiterhin in der Schwebe, aber "
+                  "Frist abgelaufen -- Durchgang laeuft weiter",
+             transport_->inflight_control());
   }
 
   if (!redetect_protocol_) {
@@ -1565,6 +1595,15 @@ void UpsHidComponent::recovery_stage_end(RecoveryStage stage) {
   if (recovery_stage_ == stage) {
     recovery_stage_ = RecoveryStage::NONE;
   }
+
+  // V2: Stufe 1 hat einen echten Anlauf beendet (Treffer, Fehlschlag oder Abbruch
+  // wegen der Frist) -- die Deckelung fuer den naechsten Anlauf faengt wieder bei 0
+  // an. Bewusst an den `stage`-Parameter gebunden, nicht an eine globale Zeile in
+  // dieser Funktion: recovery_stage_end() bedient alle vier Stufen, und ein Anlauf der
+  // Stufe 2 oder 4 hat mit dem Schwebe-Zaehler der Stufe 1 nichts zu tun.
+  if (stage == RecoveryStage::REDETECT_PROTOCOL) {
+    stage1_inflight_wait_since_ms_ = 0;
+  }
 }
 
 void UpsHidComponent::recovery_reset() {
@@ -1584,6 +1623,12 @@ void UpsHidComponent::recovery_reset() {
   // Die Meldung "kennt kein Scheibenverfahren" darf beim naechsten Ausfall wieder
   // erscheinen -- sie gilt fuer das dann aktive Protokoll, das ein anderes sein kann.
   redetect_unsupported_logged_ = false;
+
+  // V2: der erfolgreiche Lesezyklus beendet die Fehlerserie, fuer die die Frist der
+  // Stufe 1 galt. Ohne diesen Reset wuerde eine lange zurueckliegende, laengst
+  // aufgeloeste Blockade beim naechsten, ganz anderen Ausfall sofort als "abgelaufen"
+  // zaehlen -- die Frist gilt je Fehlerserie, nicht je Geraetelaufzeit.
+  stage1_inflight_wait_since_ms_ = 0;
 
   // Der haengende Transfer ist mit dem erfolgreichen Read erwiesenermassen weg. Bliebe
   // der Merker stehen, uebersprunge Stufe 3 beim naechsten, ganz anderen Ausfall die
