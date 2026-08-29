@@ -422,10 +422,13 @@ namespace sensor_type {
     // die den Ausfall vom 2026-08-23 unaufklaerbar gemacht hat.
     static constexpr const char* RECOVERY_ERRORS_STAGE1 = "recovery_errors_stage1";
     static constexpr const char* RECOVERY_ERRORS_STAGE2 = "recovery_errors_stage2";
-    // Fuer Stufe 3 gibt es ausdruecklich keinen eigenen Zaehler: sie wird auf dieser
-    // Hardware gar nicht gebaut (UPS_HID_ENABLE_PORT_POWER_CYCLE, Default 0, siehe
-    // ups_hid.h). Ihr bestehender Zaehler USB_RECOVERY_CYCLES bleibt als Bestandsentity
-    // erhalten, bekommt aber kein DIAG-01-Gegenstueck.
+    // Stufe 3 hatte hier bislang keinen eigenen Fehlerzaehler, mit der Begruendung "sie
+    // wird auf dieser Hardware gar nicht gebaut". Diese Praemisse gilt seit Plan
+    // 260829-d71, Aufgabe 5b (Commit 1da7663, UPS_HID_ENABLE_PORT_POWER_CYCLE=1) nicht
+    // mehr -- der Zweig ist erreichbar, M1 (VBUS bleibt konstant 4,8 V) galt immer nur
+    // fuer die Wirkung am USV-Ende, nicht fuer die Stack-Wirkung am ESP32-Ende (siehe
+    // ups_hid.h, Kommentar am Schalter). Ihr bestehender Zaehler USB_RECOVERY_CYCLES
+    // bleibt unveraendert als Bestandsentity erhalten.
     static constexpr const char* RECOVERY_ERRORS_STAGE4 = "recovery_errors_stage4";
     // V4 (Ausfall 2026-08-29): wie lange ist Stufe 4 noch durch das 24-h-Fenster
     // gesperrt? Am 29.08. stand "USB Recovery Given Up" 61 Minuten lang auf ON, ohne

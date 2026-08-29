@@ -364,10 +364,12 @@ void UpsHidComponent::abandon_recovery_stage(RecoveryStage stage, const char *gr
       break;
 
     case RecoveryStage::PORT_POWER_CYCLE:
-      // Der Enum-Wert existiert weiterhin (siehe RecoveryStage), aber ohne
-      // UPS_HID_ENABLE_PORT_POWER_CYCLE setzt recovery_stage_ ihn nie -- dieser Zweig
-      // ist auf dieser Hardware unerreichbar. Er bleibt trotzdem stehen, damit ein
-      // Build mit gesetztem Guard (andere Platine) denselben Aufraeumpfad hat.
+      // Bis Plan 260829-d71, Aufgabe 5b stand hier: "ohne UPS_HID_ENABLE_PORT_POWER_CYCLE
+      // setzt recovery_stage_ ihn nie -- dieser Zweig ist auf dieser Hardware
+      // unerreichbar." Das gilt seit Commit 1da7663 nicht mehr: der Guard steht auf 1,
+      // maybe_start_port_power_cycle() (hinter demselben Guard) kann recovery_stage_
+      // jetzt tatsaechlich auf PORT_POWER_CYCLE setzen, und dieser Zweig laeuft damit im
+      // echten Betrieb. Der Aufraeumpfad selbst war immer richtig -- nur nie erreicht.
       //
       // Denselben Weg zurueck wie Stufe 2: den Auftrag beim Transport ausdruecklich
       // zurueckziehen. Der Aufruf raeumt dort die Auftragsflagge, die Stufenvariable der
@@ -434,10 +436,11 @@ void UpsHidComponent::supervise_recovery_stage() {
   // Transport kommt nie wieder ein Ergebnis, und ohne Ergebnis stuende recovery_stage_
   // fuer immer auf 3.
   //
-  // Ohne UPS_HID_ENABLE_PORT_POWER_CYCLE ist dieser Zweig unerreichbar -- stage steht
-  // nie auf PORT_POWER_CYCLE, weil nichts diese Stufe je startet. Der Vergleich bleibt
-  // stehen, weil der Enum-Wert weiterhin existiert und ein Build mit gesetztem Guard
-  // denselben Schutz braucht.
+  // Bis Plan 260829-d71, Aufgabe 5b stand hier: "ohne UPS_HID_ENABLE_PORT_POWER_CYCLE ist
+  // dieser Zweig unerreichbar -- stage steht nie auf PORT_POWER_CYCLE, weil nichts diese
+  // Stufe je startet." Das gilt seit Commit 1da7663 nicht mehr: der Guard steht auf 1,
+  // und sobald maybe_start_port_power_cycle() die Stufe startet, laeuft diese Pruefung
+  // im echten Betrieb mit.
   if (stage == RecoveryStage::PORT_POWER_CYCLE && !transport_) {
     abandon_recovery_stage(stage, "kein Transport mehr, der den Zyklus beantworten koennte",
                             RecoveryFailureReason::NO_TRANSPORT);

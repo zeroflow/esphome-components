@@ -219,8 +219,11 @@ SENSOR_TYPES = {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
     },
-    # Stufe 3 entfaellt hier bewusst -- sie wird auf dieser Hardware gar nicht gebaut
-    # (UPS_HID_ENABLE_PORT_POWER_CYCLE, Default 0).
+    # Stufe 3 fehlte hier bislang, mit der Begruendung "sie wird auf dieser Hardware gar
+    # nicht gebaut". Diese Praemisse gilt seit Plan 260829-d71, Aufgabe 5b (Commit
+    # 1da7663, UPS_HID_ENABLE_PORT_POWER_CYCLE=1) nicht mehr -- M1 (VBUS bleibt konstant
+    # 4,8 V) galt immer nur fuer die Wirkung am USV-Ende, nicht fuer die Stack-Wirkung am
+    # ESP32-Ende, siehe ups_hid.h, Kommentar am Schalter.
     "recovery_errors_stage4": {
         "state_class": STATE_CLASS_TOTAL_INCREASING,
         "accuracy_decimals": 0,
