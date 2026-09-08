@@ -4,8 +4,9 @@ from esphome.components import binary_sensor
 from esphome.const import (
     CONF_DEVICE_CLASS,
     CONF_TYPE,
-    DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_BATTERY,
+    DEVICE_CLASS_BATTERY_CHARGING,
+    DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_PROBLEM,
     DEVICE_CLASS_POWER,
 )
@@ -40,8 +41,11 @@ BINARY_SENSOR_TYPES = {
     "overload": {
         "device_class": DEVICE_CLASS_POWER,
     },
+    # battery_charging statt battery: HA rendert die Klasse battery als Low/Normal, diese
+    # Entity meldet aber keinen Ladestand, sondern einen Ladevorgang -- mit battery waere
+    # "Charging" faelschlich als "Low" sichtbar.
     "charging": {
-        "device_class": DEVICE_CLASS_BATTERY,
+        "device_class": DEVICE_CLASS_BATTERY_CHARGING,
     },
     # Erholungsstufe 4 hat einen faelligen Neustart abgelehnt, weil ihr Budget erschoepft
     # ist (hoechstens zwei je Ausfall, hoechstens drei je 24 h). Ab hier versucht die
