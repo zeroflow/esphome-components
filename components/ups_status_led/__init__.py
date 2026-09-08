@@ -29,6 +29,7 @@ CONF_END_TIME = "end_time"
 CONF_BATTERY_COLOR_MODE = "battery_color_mode"
 CONF_BATTERY_LOW_THRESHOLD = "battery_low_threshold"
 CONF_BATTERY_WARNING_THRESHOLD = "battery_warning_threshold"
+CONF_BATTERY_FULL_THRESHOLD = "battery_full_threshold"
 
 def validate_time(value):
     """Validate time format HH:MM"""
@@ -75,6 +76,11 @@ CONFIG_SCHEMA = cv.Schema({
     cv.Optional(CONF_BATTERY_WARNING_THRESHOLD, default=50.0): cv.float_range(
         min=0, max=100
     ),
+    # Ab dieser Schwelle gilt PresentStatus.Charging als Erhaltungsladung, nicht mehr als
+    # echtes Nachladen -- die LED zeigt darueber gruen statt gelb.
+    cv.Optional(CONF_BATTERY_FULL_THRESHOLD, default=99.0): cv.float_range(
+        min=0, max=100
+    ),
 }).extend(cv.COMPONENT_SCHEMA)
 
 async def to_code(config):
@@ -102,6 +108,7 @@ async def to_code(config):
     # Battery thresholds
     cg.add(var.set_battery_low_threshold(config[CONF_BATTERY_LOW_THRESHOLD]))
     cg.add(var.set_battery_warning_threshold(config[CONF_BATTERY_WARNING_THRESHOLD]))
+    cg.add(var.set_battery_full_threshold(config[CONF_BATTERY_FULL_THRESHOLD]))
     
     # Night mode configuration
     if CONF_NIGHT_MODE in config:

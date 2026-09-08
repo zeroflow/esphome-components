@@ -82,6 +82,7 @@ class UpsStatusLedComponent : public Component {
   // Battery thresholds
   void set_battery_low_threshold(float threshold) { battery_low_threshold_ = threshold; }
   void set_battery_warning_threshold(float threshold) { battery_warning_threshold_ = threshold; }
+  void set_battery_full_threshold(float threshold) { battery_full_threshold_ = threshold; }
   
   // Home Assistant API methods (for web controls)
   void set_enabled_api(bool enabled) { 
@@ -153,6 +154,8 @@ class UpsStatusLedComponent : public Component {
   void calculate_color(float &r, float &g, float &b, LedPattern pattern, float brightness);
   float calculate_brightness();
   bool is_night_time() const;
+  // Bewusst nicht const: fuehrt battery_full_latched_ nach.
+  bool battery_is_full();
   
   // Pattern implementation - simplified solid colors only
   
@@ -182,16 +185,26 @@ class UpsStatusLedComponent : public Component {
   // Battery thresholds
   float battery_low_threshold_{20.0f};
   float battery_warning_threshold_{50.0f};
-  
+  float battery_full_threshold_{99.0f};
+
+  // Latch fuer battery_is_full() -- haelt den Zustand zwischen Eintritts- und
+  // Austrittsschwelle (Hysterese), siehe BATTERY_FULL_HYSTERESIS.
+  bool battery_full_latched_{false};
+
   // Pattern state tracking
   LedPattern current_pattern_{LedPattern::OFF};
   uint32_t pattern_start_time_{0};
   uint32_t last_update_{0};
   bool force_update_{false};  // Flag for immediate updates from API calls
   static constexpr uint32_t UPDATE_INTERVAL_MS = 50;   // 20Hz update rate for faster response
-  
+
   // Hardware brightness constraints
   static constexpr float MIN_HARDWARE_BRIGHTNESS = 0.2f;  // 20% minimum for switch meaning
+
+  // Hysterese fuer battery_is_full(): bei Erhaltungsladung steht der Ladestand fest auf
+  // 100 % und die Hysterese ist wirkungslos, aber ein Geraet, das um die Schwelle pendelt,
+  // faerbte die LED sonst in jedem Pollintervall (10 s) um. Kostet ein Bool.
+  static constexpr float BATTERY_FULL_HYSTERESIS = 2.0f;
   
   // Home Assistant entities
 #ifdef USE_SWITCH

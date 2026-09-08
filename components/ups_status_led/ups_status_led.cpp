@@ -1,6 +1,7 @@
 #include "ups_status_led.h"
 #include "esphome/core/log.h"
 #include <algorithm>
+#include <cmath>
 
 namespace esphome {
 namespace ups_status_led {
@@ -162,6 +163,36 @@ void UpsStatusLedComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Battery Thresholds:");
   ESP_LOGCONFIG(TAG, "    Low: %.1f%%", battery_low_threshold_);
   ESP_LOGCONFIG(TAG, "    Warning: %.1f%%", battery_warning_threshold_);
+  ESP_LOGCONFIG(TAG, "    Full: %.1f%%", battery_full_threshold_);
+}
+
+// Eaton/MGE haelt PresentStatus.Charging waehrend der Erhaltungsladung dauerhaft gesetzt,
+// solange Netz anliegt -- der FULLY_CHARGED-Zweig ist in protocol_eaton.cpp bewusst
+// auskommentiert (siehe dortige Kommentare). is_charging() liefert also bei 100 % Akku
+// weiterhin true, und die LED bliebe ohne diesen Filter dauerhaft gelb statt gruen. Das
+// Rohsignal (is_charging(), binary_sensor charging, NUT-Export) bleibt bewusst unangetastet;
+// hier wird ausschliesslich die Anzeigepolitik der LED gefiltert.
+bool UpsStatusLedComponent::battery_is_full() {
+  if (!ups_hid_) {
+    battery_full_latched_ = false;
+    return false;
+  }
+
+  float level = ups_hid_->get_battery_level();
+  if (std::isnan(level)) {
+    // Ein Datenausfall darf niemals faelschlich "voll" bedeuten -- sonst meldete die LED
+    // gruen, obwohl gar kein aktueller Messwert vorliegt.
+    battery_full_latched_ = false;
+    return false;
+  }
+
+  // Hysterese: Eintritt bei battery_full_threshold_, Austritt erst deutlich darunter.
+  if (level >= battery_full_threshold_) {
+    battery_full_latched_ = true;
+  } else if (level < battery_full_threshold_ - BATTERY_FULL_HYSTERESIS) {
+    battery_full_latched_ = false;
+  }
+  return battery_full_latched_;
 }
 
 // SOLID principle: Single Responsibility - focused pattern evaluation
@@ -169,28 +200,30 @@ LedPattern UpsStatusLedComponent::evaluate_pattern() {
   if (!ups_hid_) {
     return LedPattern::COMPONENT_ERROR;
   }
-  
+
   // Priority-based evaluation (highest priority first)
   if (!ups_hid_->is_connected()) {
     return LedPattern::OFFLINE_SOLID;
   }
-  
+
   if (ups_hid_->is_low_battery() || ups_hid_->has_fault() || ups_hid_->is_overloaded()) {
     return LedPattern::CRITICAL_SOLID;
   }
-  
+
   if (ups_hid_->is_on_battery()) {
     return LedPattern::BATTERY_WARNING;
   }
-  
-  if (ups_hid_->is_charging()) {
+
+  // Gelb bleibt dem echten Nachladen nach einem Ausfall vorbehalten -- bei vollem Akku
+  // faellt die Auswertung durch auf is_online() und liefert gruen (NORMAL_SOLID).
+  if (ups_hid_->is_charging() && !battery_is_full()) {
     return LedPattern::CHARGING_SOLID;
   }
-  
+
   if (ups_hid_->is_online()) {
     return LedPattern::NORMAL_SOLID;
   }
-  
+
   return LedPattern::NO_DATA_SOLID;
 }
 
