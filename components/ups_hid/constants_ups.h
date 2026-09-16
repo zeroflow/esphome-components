@@ -506,6 +506,11 @@ namespace text_sensor_type {
     // Zustand vor dem letzten Neustart; dieser Sensor traegt die kurze, ueber die Laufzeit
     // stabile Marke, auf die sich eine HA-Automatisierung stuetzen kann.
     static constexpr const char* LAST_RECOVERY_REASON = "last_recovery_reason";
+    // D-13 (06-04): Ausloeser des letzten Schreibzugriffs auf den USV-Countdown
+    // (auto/boot/manuell/abbruch, "keiner" seit dem Start). Wird VOR dem ersten
+    // SET_REPORT veroeffentlicht -- das ESP stirbt mit, sobald der Countdown
+    // ablaeuft, und die HA-Entity ist deshalb der einzige Beobachtungskanal (P-15).
+    static constexpr const char* SHUTDOWN_RETURN_SOURCE = "shutdown_return_source";
 }
 
 // ==================== Veraltungsmarke der Nutzdaten-Entities (V1) ====================

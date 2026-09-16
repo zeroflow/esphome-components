@@ -41,6 +41,10 @@ TEXT_SENSOR_TYPES = [
     # kurze, ueber die Laufzeit stabile Marke fuer eine HA-Automatisierung. Kein
     # device_class: text_sensor kennt nur "timestamp" und "date", keins davon passt hier.
     "last_recovery_reason",
+    # D-13 (06-04): Ausloeser des letzten shutdown_return-Schreibzugriffs
+    # (auto/boot/manuell/abbruch, "keiner" seit dem Start). Vor dem ersten
+    # SET_REPORT veroeffentlicht, das ESP stirbt mit dem Power-Cycle mit.
+    "shutdown_return_source",
 ]
 
 

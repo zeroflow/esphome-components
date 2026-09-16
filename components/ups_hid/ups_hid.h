@@ -316,6 +316,13 @@ namespace esphome
       // noch keinen gab -- damit ist "nie gelesen" nicht von "gerade gelesen" zu verwechseln.
       uint32_t millis_since_last_read() const;
 
+      // Millisekunden seit dem letzten Schreibzugriff auf den USV-Countdown
+      // (shutdown_return()/shutdown_return_cancel()). UINT32_MAX, solange seit
+      // dem Start kein einziger Zugriff stattfand (D-13, 06-04) -- damit ist
+      // "nie geschrieben" nicht von "gerade geschrieben" zu verwechseln, analog
+      // zu millis_since_last_read().
+      uint32_t millis_since_shutdown_return() const;
+
       // Fehlerzaehler einer einzelnen Erholungsstufe, ueber die gesamte Laufzeit (DIAG-01).
       // Liest bewusst total_attempts und nicht attempts: recovery_reset() loescht attempts
       // nach jedem erfolgreichen Lesezyklus, unter state_class: total_increasing waere ein
@@ -667,6 +674,27 @@ namespace esphome
       // unbekannt.
       float shutdown_return_runtime_s_{NAN};
       bool shutdown_return_r8_warnung_{false};
+
+      // D-13 (06-04): Zeitpunkt, Ausloeser und "seit dem Start ueberhaupt
+      // schon geschrieben"-Flanke des letzten Schreibzugriffs auf den
+      // USV-Countdown. Atomar aus demselben Grund wie
+      // shutdown_return_supported_ -- shutdown_return()/shutdown_return_cancel()
+      // laufen ueber Button-/Automatik-Pfade, nicht zwingend im Loop-Task.
+      // Reiner RAM-Zustand: ein Neustart loescht ihn wieder auf "keiner" --
+      // die HA-Historie haelt den vorherigen Stand als Kante fest, das ist die
+      // Absicht (docs/hid-robustheit.md § 11), kein NVS-Merker noetig.
+      std::atomic<uint32_t> shutdown_return_zeitpunkt_ms_{0};
+      std::atomic<bool> shutdown_return_seit_start_{false};
+      ShutdownReturnAusloeser shutdown_return_letzter_ausloeser_{ShutdownReturnAusloeser::KEINER};
+
+      // Veroeffentlicht Ausloeser/Zeitpunkt (Aufgabe 1) sowie Ergebnis,
+      // Restlaufzeit und R8-Warnung (Aufgabe 2) als Diagnose-Entities.
+      // Unbedingt aus update() gerufen (wie publish_recovery_state()), damit
+      // nach dem Boot "keiner" in HA steht -- zusaetzlich unmittelbar aus
+      // shutdown_return()/shutdown_return_cancel() VOR dem ersten SET_REPORT
+      // (P-15): das ESP stirbt mit dem Power-Cycle mit, die Entity muss also
+      // laengst draussen sein, bevor der Countdown ablaeuft.
+      void publish_shutdown_return_state_();
 
       // Liest is_on_battery()/is_low_battery()/ups_data_fresh() und den
       // 0x09-Readback, uebergibt sie an shutdown_return_flanke_.bewerte() und

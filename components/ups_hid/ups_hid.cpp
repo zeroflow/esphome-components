@@ -82,6 +82,12 @@ void UpsHidComponent::update() {
   publish_diagnostics();
   publish_recovery_state();
 
+  // D-13 (06-04): unbedingt aus update(), wie publish_recovery_state() -- so
+  // steht nach dem Boot "keiner" (Ausloeser) statt einer leeren Entity in HA.
+  // shutdown_return()/shutdown_return_cancel() rufen dieselbe Methode
+  // zusaetzlich unmittelbar selbst, VOR dem ersten SET_REPORT (P-15).
+  publish_shutdown_return_state_();
+
   // V1 (Ausfall 2026-08-29): im selben unbedingten Block wie die drei publish_* oben
   // und aus demselben Grund -- das ist genau der fehlende zweite Aufrufpfad, der die
   // Nutzdaten-Entities bei ausbleibendem Lesezyklus veraltet, waehrend update_sensors()
@@ -1362,6 +1368,24 @@ void UpsHidComponent::publish_recovery_state() {
 #endif
 }
 
+// D-13 (06-04): Diagnose-Entities des Power-Cycles. Gerufen unbedingt aus
+// update() (nach dem Boot steht "keiner" in HA) und zusaetzlich unmittelbar
+// aus shutdown_return()/shutdown_return_cancel() VOR dem ersten SET_REPORT
+// (P-15) -- das ESP stirbt mit dem Power-Cycle mit, die Entity muss also
+// laengst draussen sein.
+void UpsHidComponent::publish_shutdown_return_state_() {
+#ifdef USE_TEXT_SENSOR
+  auto quelle_it = text_sensors_.find(text_sensor_type::SHUTDOWN_RETURN_SOURCE);
+  if (quelle_it != text_sensors_.end() && quelle_it->second != nullptr) {
+    const std::string state(shutdown_return_ausloeser_marke(shutdown_return_letzter_ausloeser_));
+    // Nur bei Aenderung senden, dasselbe Muster wie publish_recovery_state().
+    if (!quelle_it->second->has_state() || quelle_it->second->state != state) {
+      quelle_it->second->publish_state(state);
+    }
+  }
+#endif
+}
+
 void UpsHidComponent::maybe_start_protocol_redetect() {
   // Laeuft schon ein Durchlauf, ist hier nichts zu tun. Ohne diese Sperre wuerde die
   // Pruefung -- die jetzt bei jedem Poll laeuft -- einen laufenden Durchlauf nach
@@ -1985,6 +2009,20 @@ uint32_t UpsHidComponent::millis_since_last_read() const {
   return millis() - last;
 }
 
+// D-13 (06-04): Millisekunden seit dem letzten Schreibzugriff auf den
+// USV-Countdown. shutdown_return_seit_start_ statt "0 heisst nie" (wie bei
+// millis_since_last_read()), weil millis() selbst frueh im Boot durchaus 0
+// sein kann und ein Schreibzugriff in genau dieser Millisekunde sonst als
+// "nie" missgedeutet wuerde.
+uint32_t UpsHidComponent::millis_since_shutdown_return() const {
+  if (!shutdown_return_seit_start_.load(std::memory_order_relaxed)) {
+    return UINT32_MAX;
+  }
+  // Modulo-Arithmetik wie millis_since_last_read(): die Subtraktion zweier
+  // uint32_t stimmt auch ueber den 49-Tage-Umlauf von millis() hinweg.
+  return millis() - shutdown_return_zeitpunkt_ms_.load(std::memory_order_relaxed);
+}
+
 bool UpsHidComponent::is_connected() const {
   return transport_ && transport_->is_connected();
 }
@@ -2521,9 +2559,13 @@ PayloadGroup klassifiziere_text_sensor(const std::string &type) {
     return PayloadGroup::IDENTITAET;
   }
   // Gruppe D: der Protokollname (PROTOCOL) sagt etwas ueber die Erkennung, nicht ueber
-  // den jetzigen Zustand der USV; die uebrigen drei sind bereits Diagnose-Entities.
+  // den jetzigen Zustand der USV; die uebrigen sind bereits Diagnose-Entities.
+  // SHUTDOWN_RETURN_SOURCE (D-13, 06-04) ist Komponentenzustand ohne Report-Bezug --
+  // wie USB_STATE muss sie gerade im Ausfall/nach dem Boot ablesbar bleiben, statt mit
+  // den Nutzdaten-Entities zu veralten.
   if (type == text_sensor_type::USB_STATE || type == text_sensor_type::LAST_RECOVERY ||
-      type == text_sensor_type::LAST_RECOVERY_REASON || type == text_sensor_type::PROTOCOL) {
+      type == text_sensor_type::LAST_RECOVERY_REASON || type == text_sensor_type::PROTOCOL ||
+      type == text_sensor_type::SHUTDOWN_RETURN_SOURCE) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;
@@ -2979,6 +3021,15 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
              marke, werte.wert_0x09, shutdown_return_runtime_s_);
   }
 
+  // D-13/P-15: Ausloeser und Zeitpunkt VOR dem ersten SET_REPORT festhalten
+  // und veroeffentlichen -- alles, was update() sonst noch tut, laeuft erst
+  // wieder nach diesem Aufruf, und das ESP kann mit dem Power-Cycle mit
+  // sterben, bevor ein spaeterer Aufruf die Entity je erreichte.
+  shutdown_return_zeitpunkt_ms_.store(millis(), std::memory_order_relaxed);
+  shutdown_return_seit_start_.store(true, std::memory_order_relaxed);
+  shutdown_return_letzter_ausloeser_ = ausloeser;
+  publish_shutdown_return_state_();
+
   bool erfolg = true;
   if (!active_protocol_->set_start_delay(werte.wert_0x0a)) {
     ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeStartup 0x0A fehlgeschlagen -- nichts weiter "
@@ -3034,6 +3085,13 @@ bool UpsHidComponent::shutdown_return_cancel() {
       return false;
     }
   }
+
+  // D-13/P-15: wie in shutdown_return() -- Ausloeser und Zeitpunkt VOR dem
+  // ersten SET_REPORT festhalten und veroeffentlichen.
+  shutdown_return_zeitpunkt_ms_.store(millis(), std::memory_order_relaxed);
+  shutdown_return_seit_start_.store(true, std::memory_order_relaxed);
+  shutdown_return_letzter_ausloeser_ = ShutdownReturnAusloeser::ABBRUCH;
+  publish_shutdown_return_state_();
 
   // Reihenfolge 0x09 zuerst, weil der Abschalt-Countdown zuerst gestoppt
   // werden muss; NUT shutdown.stop schreibt ebenfalls zuerst 0x09.
