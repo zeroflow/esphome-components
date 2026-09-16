@@ -179,7 +179,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RESTORE_VALUE): cv.boolean,
             cv.Optional(CONF_INITIAL_VALUE): cv.float_,
         }
-    ),
+    ).extend(cv.COMPONENT_SCHEMA),
     _resolve_type,
     _apply_type_defaults,
     _validate_local_setpoint_keys,
@@ -193,6 +193,11 @@ async def to_code(config):
         max_value=config["max_value"],
         step=config["step"],
     )
+    # UpsControlNumber ist Component (nicht nur number::Number) -- ohne register_component()
+    # ruft ESPHome setup()/dump_config() nie auf: kein NVS-Restore, kein publish_state(), der
+    # Sollwert blieb auf dem Konstruktions-Default stehen (Nachtrag Number-Registrierung,
+    # 06-05-Abweichung). setup() greift nur auf den atomaren Sollwert zu, kein USB (R4).
+    await cg.register_component(var, config)
 
     ups_hid = await cg.get_variable(config[CONF_UPS_HID_ID])
     cg.add(var.set_parent(ups_hid))
