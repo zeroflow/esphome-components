@@ -15,7 +15,9 @@ The component automatically displays these solid color patterns based on UPS sta
 
 1. **🔴 Critical Alert** (Solid red) - Low battery, fault, or overload
 2. **🟠 Battery Power** (Solid orange) - Running on battery
-3. **🟡 Charging** (Solid yellow) - Battery charging while online
+3. **🟡 Charging** (Solid yellow) - Battery charging while online; once the battery
+   reaches `battery_full_threshold`, this falls through to the Normal (green) pattern
+   instead — a full battery on trickle charge is not "charging" for the LED
 4. **🟢 Normal** (Solid green) - Normal operation
 5. **🔵 UPS Offline** (Solid blue) - UPS disconnected
 6. **🟣 No Data** (Solid purple) - Component connected but no data
@@ -62,6 +64,7 @@ ups_status_led:
   battery_color_mode: gradient   # discrete or gradient (default: discrete)
   battery_low_threshold: 20      # Critical threshold % (default: 20)
   battery_warning_threshold: 50  # Warning threshold % (default: 50)
+  battery_full_threshold: 99.0   # Charging pattern falls back to Normal (green) at/above this % (default: 99.0)
   
   # Night mode settings
   night_mode:
@@ -70,6 +73,12 @@ ups_status_led:
     start_time: "22:00"        # Start time HH:MM (default: 22:00)
     end_time: "07:00"          # End time HH:MM (default: 07:00)
 ```
+
+`battery_full_threshold` has a 2 percentage-point hysteresis: the pattern enters "full"
+(green) at or above the threshold and only leaves it again once the battery level drops
+below `threshold - 2.0`, so trickle-charge noise around the threshold doesn't flip the
+LED back and forth every poll cycle. This filtering is LED-only — `binary_sensor.charging`
+and the NUT server's `CHRG` status flag keep showing the raw charging signal unchanged.
 
 ## Home Assistant Entities
 

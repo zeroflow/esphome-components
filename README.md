@@ -23,7 +23,7 @@ Monitor UPS devices via direct USB connection on ESP32-S3. Supports APC, CyberPo
 Smart LED status indicator for UPS monitoring with automatic pattern management and night mode. Provides visual status indication using solid colors with thread-safe runtime configuration.
 
 **Key Features:**
-- **7 solid color patterns**: Critical (red), Battery (orange), Charging (yellow), Normal (green), Offline (blue), No Data (purple), Error (white)
+- **7 solid color patterns**: Critical (red), Battery (orange), Charging (yellow, falls back to green once the battery is full via `battery_full_threshold`), Normal (green), Offline (blue), No Data (purple), Error (white)
 - **Night mode**: Time-based brightness dimming with color compensation for WS2812 LEDs
 - **Home Assistant controls**: Enable/disable, brightness, night mode settings via web UI
 - **Thread-safe operation**: Safe concurrent access from web UI and main loop
