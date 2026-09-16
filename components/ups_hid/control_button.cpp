@@ -15,6 +15,8 @@ void UpsHidButton::dump_config() {
     ESP_LOGCONFIG(BUTTON_TAG, "  Beeper action: %s", beeper_action_.c_str());
   } else if (button_type_ == BUTTON_TYPE_TEST) {
     ESP_LOGCONFIG(BUTTON_TAG, "  Test action: %s", test_action_.c_str());
+  } else if (button_type_ == BUTTON_TYPE_POWER) {
+    ESP_LOGCONFIG(BUTTON_TAG, "  Power action: %s", power_action_.c_str());
   }
 }
 
@@ -27,8 +29,10 @@ void UpsHidButton::press_action() {
   if (!parent_->is_connected()) {
     if (button_type_ == BUTTON_TYPE_BEEPER) {
       ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute beeper action: %s", beeper_action_.c_str());
-    } else {
+    } else if (button_type_ == BUTTON_TYPE_TEST) {
       ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute test action: %s", test_action_.c_str());
+    } else {
+      ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute power action: %s", power_action_.c_str());
     }
     return;
   }
@@ -101,6 +105,23 @@ void UpsHidButton::press_action() {
       ESP_LOGI(BUTTON_TAG, "Test action '%s' executed successfully", test_action_.c_str());
     } else {
       ESP_LOGW(BUTTON_TAG, "Failed to execute test action: %s", test_action_.c_str());
+    }
+  }
+  else if (button_type_ == BUTTON_TYPE_POWER) {
+    ESP_LOGI(BUTTON_TAG, "Executing power action: %s", power_action_.c_str());
+
+    if (power_action_ == power::ACTION_SHUTDOWN_RETURN) {
+      success = parent_->shutdown_return(ShutdownReturnAusloeser::MANUELL);
+    } else {
+      // power::ACTION_CANCEL kommt erst in Aufgabe 2 hinzu (shutdown_return_cancel()).
+      ESP_LOGE(BUTTON_TAG, "Unknown power action: %s", power_action_.c_str());
+      return;
+    }
+
+    if (success) {
+      ESP_LOGI(BUTTON_TAG, "Power action '%s' executed successfully", power_action_.c_str());
+    } else {
+      ESP_LOGW(BUTTON_TAG, "Failed to execute power action: %s", power_action_.c_str());
     }
   }
 }

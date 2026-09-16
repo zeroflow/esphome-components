@@ -56,6 +56,10 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 // Include waere der Typ hier nicht deklariert, auch wenn ups_hid.cpp ihn ohnehin
 // einbindet.
 #include "constants_ups.h"
+// ShutdownReturnAusloeser/ShutdownReturnWerte (06-02) werden als Membertyp und
+// Parametertyp in dieser Datei selbst gebraucht (shutdown_return(),
+// shutdown_delay_setpoint_s_).
+#include "shutdown_return.h"
 
 namespace esphome
 {
@@ -338,6 +342,29 @@ namespace esphome
       bool set_battery_charge_low(int percent);
       void request_delay_refresh() { /* No-op for now - could trigger update if needed */ }
 
+      // shutdown.return (R1/E-01): schreibt DelayBeforeStartup (0x0A) vor
+      // DelayBeforeShutdown (0x09) -- die Reihenfolge ist R1, nicht optional.
+      // ausloeser geht nur in Log/Diagnose (R7) ein, nicht in die berechneten Werte.
+      bool shutdown_return(ShutdownReturnAusloeser ausloeser);
+
+      // ESP-lokale Sollwerte fuer shutdown_return() (D-01/D-02) -- geklemmt auf
+      // 0..shutdown_return_vorgaben::MAX_DELAY_SEC. Die NVS-Ablage macht die
+      // Number-Plattform (UpsControlNumber, Aufgabe 3), nicht diese Methoden.
+      void set_shutdown_delay_setpoint(int32_t sekunden);
+      void set_start_delay_setpoint(int32_t sekunden);
+      int32_t get_shutdown_delay_setpoint() const {
+        return shutdown_delay_setpoint_s_.load(std::memory_order_relaxed);
+      }
+      int32_t get_start_delay_setpoint() const {
+        return start_delay_setpoint_s_.load(std::memory_order_relaxed);
+      }
+
+      // Wendet shutdown_return_berechne() auf die aktuellen Sollwerte an --
+      // gemeinsame Berechnungsstelle fuer shutdown_return() und Diagnose (06-06).
+      ShutdownReturnWerte get_shutdown_return_werte() const {
+        return shutdown_return_berechne(get_shutdown_delay_setpoint(), get_start_delay_setpoint());
+      }
+
       // Sensor registration methods (conditional on platform availability)
 #ifdef USE_SENSOR      
       void register_sensor(sensor::Sensor *sens, const std::string &type);
@@ -574,6 +601,13 @@ namespace esphome
       };
       ErrorRateLimit usb_error_limiter_;
       ErrorRateLimit protocol_error_limiter_;
+
+      // shutdown_return-Sollwerte (D-01/D-02): atomar, weil der NUT-Task (06-03)
+      // sie liest, waehrend die Number-Plattform (control_number.cpp) sie im
+      // Loop-Task schreibt. Die NVS-Ablage selbst liegt bei der Number, nicht
+      // hier -- diese Member sind nur der Laufzeitwert.
+      std::atomic<int32_t> shutdown_delay_setpoint_s_{shutdown_return_vorgaben::SHUTDOWN_DELAY_SEC};
+      std::atomic<int32_t> start_delay_setpoint_s_{shutdown_return_vorgaben::START_DELAY_SEC};
 
       // Clean architecture members
       std::unique_ptr<IUsbTransport> transport_;

@@ -31,20 +31,23 @@ class UpsHidButton : public button::Button, public Component {
   void set_ups_hid_parent(UpsHidComponent *parent) { parent_ = parent; }
   void set_beeper_action(const std::string &action) { beeper_action_ = action; button_type_ = BUTTON_TYPE_BEEPER; }
   void set_test_action(const std::string &action) { test_action_ = action; button_type_ = BUTTON_TYPE_TEST; }
-  
+  void set_power_action(const std::string &action) { power_action_ = action; button_type_ = BUTTON_TYPE_POWER; }
+
   void dump_config() override;
 
  protected:
   void press_action() override;
-  
+
   enum ButtonType {
     BUTTON_TYPE_BEEPER,
-    BUTTON_TYPE_TEST
+    BUTTON_TYPE_TEST,
+    BUTTON_TYPE_POWER
   };
-  
+
   UpsHidComponent *parent_{nullptr};
   std::string beeper_action_{};
   std::string test_action_{};
+  std::string power_action_{};
   ButtonType button_type_{BUTTON_TYPE_BEEPER};
 };
 

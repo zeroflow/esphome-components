@@ -2852,6 +2852,74 @@ bool UpsHidComponent::set_reboot_delay(int seconds) {
   return active_protocol_->set_reboot_delay(seconds);
 }
 
+void UpsHidComponent::set_shutdown_delay_setpoint(int32_t sekunden) {
+  if (sekunden < 0) {
+    sekunden = 0;
+  } else if (sekunden > shutdown_return_vorgaben::MAX_DELAY_SEC) {
+    sekunden = shutdown_return_vorgaben::MAX_DELAY_SEC;
+  }
+  shutdown_delay_setpoint_s_.store(sekunden, std::memory_order_relaxed);
+}
+
+void UpsHidComponent::set_start_delay_setpoint(int32_t sekunden) {
+  if (sekunden < 0) {
+    sekunden = 0;
+  } else if (sekunden > shutdown_return_vorgaben::MAX_DELAY_SEC) {
+    sekunden = shutdown_return_vorgaben::MAX_DELAY_SEC;
+  }
+  start_delay_setpoint_s_.store(sekunden, std::memory_order_relaxed);
+}
+
+// shutdown.return (R1, E-01): die Reihenfolge ist keine Feinheit -- die USV
+// startet den Abschalt-Countdown erst mit dem Schreiben von 0x09, das ESP
+// stirbt mit, sobald der Countdown ablaeuft. 0x0A (DelayBeforeStartup) muss
+// deshalb VOR 0x09 (DelayBeforeShutdown) geschrieben sein, sonst liefe der
+// Countdown mit der falschen (oder gar keiner) Startverzoegerung an.
+bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
+  const char *marke = shutdown_return_ausloeser_marke(ausloeser);
+
+  if (!active_protocol_ || !is_connected()) {
+    ESP_LOGW(TAG, "shutdown_return (%s): kein aktives Protokoll oder nicht verbunden", marke);
+    return false;
+  }
+
+  ShutdownReturnWerte werte = get_shutdown_return_werte();
+  if (werte.ablehnung) {
+    ESP_LOGE(TAG, "shutdown_return (%s) abgelehnt: %s", marke, werte.ablehnung);
+    return false;
+  }
+  if (werte.warnung) {
+    ESP_LOGW(TAG, "shutdown_return (%s): %s", marke, werte.warnung);
+  }
+
+  ESP_LOGW(TAG,
+           "shutdown_return (%s): schreibe DelayBeforeStartup 0x0A=%d s, danach DelayBeforeShutdown "
+           "0x09=%d s (E-01 %s)",
+           marke, werte.wert_0x0a, werte.wert_0x09, shutdown_return_vorgaben::VARIANTE);
+
+  if (!active_protocol_->set_start_delay(werte.wert_0x0a)) {
+    ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeStartup 0x0A fehlgeschlagen -- nichts weiter "
+                  "geschrieben",
+             marke);
+    return false;
+  }
+
+  if (!active_protocol_->set_shutdown_delay(werte.wert_0x09)) {
+    ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeShutdown 0x09 fehlgeschlagen -- nehme "
+                  "DelayBeforeStartup 0x0A zurueck (P-06)",
+             marke);
+    if (!active_protocol_->set_start_delay(shutdown_return_vorgaben::KEIN_COUNTDOWN)) {
+      ESP_LOGW(TAG, "shutdown_return (%s): Ruecknahme von DelayBeforeStartup 0x0A ebenfalls fehlgeschlagen",
+               marke);
+    }
+    return false;
+  }
+
+  ESP_LOGW(TAG, "shutdown_return (%s): erfolgreich geschrieben (0x0A=%d s, 0x09=%d s)", marke, werte.wert_0x0a,
+           werte.wert_0x09);
+  return true;
+}
+
 // Additional protocol access method
 std::string UpsHidComponent::get_protocol_name() const {
   if (active_protocol_) {

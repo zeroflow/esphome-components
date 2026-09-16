@@ -348,6 +348,12 @@ namespace beeper {
     static constexpr uint8_t CONTROL_MUTE = 0x03;
 }
 
+// ==================== Power Cycle Actions (shutdown.return, R1/R6) ====================
+namespace power {
+    static constexpr const char* ACTION_SHUTDOWN_RETURN = "shutdown_return";
+    static constexpr const char* ACTION_CANCEL = "cancel";
+}
+
 // ==================== Test Actions ====================
 namespace test {
     static constexpr const char* ACTION_BATTERY_QUICK = "battery_quick";
