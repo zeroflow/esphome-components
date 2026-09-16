@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 // Reine, geraetefreie Logik fuer shutdown.return (R1/R6/E-01, siehe
@@ -94,6 +95,148 @@ inline ShutdownReturnWerte shutdown_return_berechne(int32_t shutdown_delay_s, in
   }
   return werte;
 }
+
+// Eine einzelne Beobachtung fuer ShutdownReturnFlanke::bewerte() (06-03,
+// D-06/D-08). frisch/countdown_bekannt kommen aus ups_data_fresh() bzw. der
+// Gueltigkeitsmarke des 0x09-Readbacks (delay_shutdown_valid) -- ohne beide
+// ist die Beobachtung fuer die Flanke wertlos (P-02). countdown_shutdown_s
+// ist der Rohwert-Readback von 0x09 (KEIN_COUNTDOWN = -1, kein Countdown).
+struct ShutdownReturnBeobachtung {
+  bool frisch{false};
+  bool countdown_bekannt{false};
+  bool auf_batterie{false};
+  bool low_battery{false};
+  int32_t countdown_shutdown_s{shutdown_return_vorgaben::KEIN_COUNTDOWN};
+};
+
+// Reine Zustandsmaschine fuer die shutdown_return-Automatik (R2-R4). Kennt
+// weder ESPHome noch die USV -- bewerte() bekommt jede Beobachtung von
+// aussen (UpsHidComponent::evaluate_shutdown_return_trigger_()) und liefert
+// hoechstens einen Ausloeser pro Aufruf zurueck. Kein NVS-Merker (D-05/P-08):
+// der Readback von 0x09 (countdown_shutdown_s) ist die einzige Quelle der
+// Wahrheit fuer "Countdown laeuft", scharf_/ausstehend_/versuche_ leben nur
+// im RAM und sind nach einem ESP-Neustart wieder UNBEKANNT -- der Boot-Fall
+// (D-07) ist genau deshalb ein Sonderfall der ersten Beobachtung, kein
+// eigener Zustand.
+class ShutdownReturnFlanke {
+ public:
+  // D-07: abschaltbar per YAML (trigger_on_boot). Default true.
+  void set_trigger_on_boot(bool aktiv) { trigger_on_boot_ = aktiv; }
+
+  // Wertet genau eine frische oder veraltete Beobachtung aus und liefert
+  // hoechstens einen Ausloeser. Reihenfolge der Regeln ist verbindlich
+  // (06-03-PLAN.md Aufgabe 1) -- sie ist keine Optimierung, sondern die
+  // Spezifikation selbst.
+  ShutdownReturnAusloeser bewerte(const ShutdownReturnBeobachtung &b) {
+    // 1: ein Schreibzugriff ist unterwegs (defer()) -- bis melde_ergebnis()
+    // zurueckmeldet, wird nichts Neues ausgeloest.
+    if (ausstehend_) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 2: veraltete Daten oder ein unbekannter Readback sind weder "wahr"
+    // noch "falsch" (D-06). Zustand bleibt unangetastet.
+    if (!b.frisch || !b.countdown_bekannt) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    const bool bedingung = b.auf_batterie && b.low_battery;
+    const bool laeuft = b.countdown_shutdown_s != shutdown_return_vorgaben::KEIN_COUNTDOWN;
+
+    // 4: erste gueltige Beobachtung seit dem Start (bzw. seit der letzten
+    // Neuinitialisierung) -- der Boot-Fall (D-07).
+    if (stand_ == Stand::UNBEKANNT) {
+      stand_ = bedingung ? Stand::WAHR : Stand::FALSCH;
+      if (!bedingung) {
+        return ShutdownReturnAusloeser::KEINER;
+      }
+      if (laeuft || !trigger_on_boot_) {
+        // Ein Countdown laeuft bereits (D-05), oder der Boot-Ausloeser ist
+        // abgeschaltet (R4-Abweichung, D-07): nicht scharf, bis die
+        // Bedingung einmal frisch falsch war.
+        scharf_ = false;
+        return ShutdownReturnAusloeser::KEINER;
+      }
+      ausstehend_ = true;
+      versuche_ = 1;
+      letzter_ausloeser_ = ShutdownReturnAusloeser::BOOT;
+      return ShutdownReturnAusloeser::BOOT;
+    }
+
+    // 5: ab hier gab es schon eine gueltige Beobachtung -- vorher haelt den
+    // Zustand VOR dieser Aktualisierung fest, fuer die Flankenerkennung in
+    // Regel 10.
+    const Stand vorher = stand_;
+    stand_ = bedingung ? Stand::WAHR : Stand::FALSCH;
+
+    // 6: Bedingung frisch falsch und kein Countdown -- neu scharf (D-08).
+    if (!bedingung && !laeuft) {
+      scharf_ = true;
+      versuche_ = 0;
+      wiederholung_offen_ = false;
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 7: Bedingung falsch (aber ein Countdown laeuft noch) -- nicht neu
+    // scharf, kein Ausloeser.
+    if (!bedingung) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 8: ein Countdown laeuft bereits -- nichts schreiben (D-05), egal ob
+    // Flanke oder nicht.
+    if (laeuft) {
+      wiederholung_offen_ = false;
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 9: nicht scharf (bereits ausgeloest, noch nicht neu scharf geworden).
+    if (!scharf_) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 10: steigende Flanke, oder ein vorheriger Schreibversuch ist
+    // fehlgeschlagen und darf erneut versucht werden (P-06, Aufgabe 2).
+    if (vorher == Stand::FALSCH || wiederholung_offen_) {
+      ausstehend_ = true;
+      versuche_++;
+      if (vorher == Stand::FALSCH) {
+        letzter_ausloeser_ = ShutdownReturnAusloeser::AUTO;
+      }
+      wiederholung_offen_ = false;
+      return letzter_ausloeser_;
+    }
+
+    // 11: kein Sonderfall zutreffend.
+    return ShutdownReturnAusloeser::KEINER;
+  }
+
+  // Rueckmeldung des Aufrufers nach dem Schreibzugriff aus Regel 4/10.
+  // geschrieben == false bedeutet hier (Aufgabe 1) ebenfalls "nicht mehr
+  // scharf" -- kein stiller Dauerversuch. Die Wiederholung mit begrenzten
+  // Versuchen (P-06) kommt erst in Aufgabe 2 hinzu.
+  void melde_ergebnis(bool geschrieben) {
+    (void) geschrieben;
+    ausstehend_ = false;
+    scharf_ = false;
+    wiederholung_offen_ = false;
+  }
+
+  bool scharf() const { return scharf_; }
+  bool ausstehend() const { return ausstehend_; }
+  uint8_t versuche() const { return versuche_; }
+
+ private:
+  enum class Stand : uint8_t { UNBEKANNT, FALSCH, WAHR };
+
+  Stand stand_{Stand::UNBEKANNT};
+  bool scharf_{true};
+  bool ausstehend_{false};
+  bool wiederholung_offen_{false};
+  uint8_t versuche_{0};
+  bool trigger_on_boot_{true};
+  ShutdownReturnAusloeser letzter_ausloeser_{ShutdownReturnAusloeser::KEINER};
+};
 
 }  // namespace ups_hid
 }  // namespace esphome

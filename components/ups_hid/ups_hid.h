@@ -270,6 +270,17 @@ namespace esphome
       // Low-Battery-Sperre und die Budget-Sperre im NVS unveraendert wirksam --
       // dieser Schalter umgeht keine der beiden.
       void set_stage4_auto_reboot(bool aktiv) { stage4_auto_reboot_ = aktiv; }
+
+      // shutdown_return-Automatik (R2-R4, 06-CONTEXT.md D-05/D-06/D-07/D-08):
+      // loest bei der steigenden Flanke von (auf Batterie UND Low Battery)
+      // automatisch shutdown_return() aus -- Details in
+      // evaluate_shutdown_return_trigger_() und shutdown_return.h
+      // (ShutdownReturnFlanke).
+      //
+      // Standard ist aus, aus demselben Grund wie set_stage4_auto_reboot()
+      // oben (P-04): ein automatisches Abschalten des USV-Ausgangs darf
+      // nicht stillschweigend zur Voreinstellung werden.
+      void set_shutdown_return_auto_trigger(bool aktiv) { shutdown_return_auto_trigger_ = aktiv; }
       void set_usb_vendor_id(uint16_t vendor_id) { 
         usb_vendor_id_ = vendor_id; 
       }
@@ -634,6 +645,20 @@ namespace esphome
       // ups_data_.config (unter data_mutex_) samt Gueltigkeitsmarken und
       // Log-Zeile (R7). anlass geht nur ins Log ein ("shutdown_return"/"cancel").
       void shutdown_return_readback_(const char *anlass);
+
+      // Automatik (R2-R4): reine Flankenzustandsmaschine, ausgewertet aus
+      // evaluate_shutdown_return_trigger_() nach jedem erfolgreichen
+      // Lesezyklus (update()). Aus, bis set_shutdown_return_auto_trigger()
+      // ihn bewusst setzt (P-04).
+      ShutdownReturnFlanke shutdown_return_flanke_;
+      bool shutdown_return_auto_trigger_{false};
+
+      // Liest is_on_battery()/is_low_battery()/ups_data_fresh() und den
+      // 0x09-Readback, uebergibt sie an shutdown_return_flanke_.bewerte() und
+      // stoesst bei einem Ausloeser den eigentlichen Schreibzugriff ueber
+      // defer() an (P-05, D-11). Wird aus update() nach
+      // check_and_update_timers() gerufen.
+      void evaluate_shutdown_return_trigger_();
 
       // Clean architecture members
       std::unique_ptr<IUsbTransport> transport_;

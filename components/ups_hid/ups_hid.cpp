@@ -241,6 +241,11 @@ void UpsHidComponent::update() {
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
+
+    // shutdown_return-Automatik (06-03, R2-R4): letzte Anweisung des
+    // Erfolgszweigs, damit sie mit den frischesten Daten dieses Lesezyklus
+    // arbeitet (is_on_battery()/is_low_battery()/Readback 0x09).
+    evaluate_shutdown_return_trigger_();
   } else {
     if (read_failures_ == 0) {
       read_failure_since_ms_ = millis();
@@ -1771,6 +1776,16 @@ void UpsHidComponent::dump_config() {
 #ifdef USE_TEXT_SENSOR
   ESP_LOGCONFIG(TAG, "  Registered Text Sensors: %zu", text_sensors_.size());
 #endif
+
+  // shutdown_return-Automatik (06-03, R2-R4): sichtbar machen, ob sie scharf
+  // ist, welche E-01-Variante diese Firmware schreibt, und die aktuellen
+  // Sollwerte -- dieselben drei Angaben, die evaluate_shutdown_return_trigger_()
+  // auch verwendet.
+  ESP_LOGCONFIG(TAG, "  shutdown_return automatische Ausloesung: %s",
+                shutdown_return_auto_trigger_ ? status::YES : status::NO);
+  ESP_LOGCONFIG(TAG, "  shutdown_return E-01-Variante: %s", shutdown_return_vorgaben::VARIANTE);
+  ESP_LOGCONFIG(TAG, "  shutdown_return Sollwerte: Shutdown Delay=%d s, Start Delay=%d s",
+                static_cast<int>(get_shutdown_delay_setpoint()), static_cast<int>(get_start_delay_setpoint()));
 }
 
 // ---- Zeitbudget des Loop-Tasks ----
@@ -3058,6 +3073,64 @@ void UpsHidComponent::shutdown_return_readback_(const char *anlass) {
   }
 
   ESP_LOGI(TAG, "Readback nach %s: 0x09=%d s, 0x0A=%d s", anlass, shutdown_clamped, start_clamped);
+}
+
+// shutdown_return-Automatik (06-03, R2-R4): wird aus update() nach jedem
+// erfolgreichen Lesezyklus gerufen. Liest nur die aktuellen Zustaende und
+// uebergibt sie an shutdown_return_flanke_ -- die Zustandsmaschine selbst
+// (D-05/D-06/D-07/D-08) lebt vollstaendig in shutdown_return.h.
+void UpsHidComponent::evaluate_shutdown_return_trigger_() {
+  if (!shutdown_return_auto_trigger_ || !shutdown_return_supported()) {
+    return;
+  }
+
+  // is_on_battery()/is_low_battery()/ups_data_fresh() sperren data_mutex_
+  // selbst (siehe Interface-Hinweis 06-03-PLAN.md) -- nicht unter einer
+  // bereits gehaltenen Sperre aufrufen.
+  const bool auf_batterie = is_on_battery();
+  const bool lb = is_low_battery();
+  const bool frisch = ups_data_fresh();
+
+  int16_t delay_shutdown;
+  bool delay_shutdown_valid;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    delay_shutdown = ups_data_.config.delay_shutdown;
+    delay_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+  }
+
+  ShutdownReturnBeobachtung b{};
+  b.frisch = frisch;
+  b.countdown_bekannt = delay_shutdown_valid;
+  b.auf_batterie = auf_batterie;
+  b.low_battery = lb;
+  b.countdown_shutdown_s =
+      delay_shutdown_valid ? static_cast<int32_t>(delay_shutdown) : shutdown_return_vorgaben::KEIN_COUNTDOWN;
+
+  const ShutdownReturnAusloeser ausloeser = shutdown_return_flanke_.bewerte(b);
+  if (ausloeser == ShutdownReturnAusloeser::KEINER) {
+    return;
+  }
+
+  const char *marke = shutdown_return_ausloeser_marke(ausloeser);
+  const float runtime_s = get_runtime_minutes() * 60.0f;
+  ESP_LOGW(TAG, "shutdown_return automatisch ausgeloest (%s): auf Batterie, LB, 0x09=-1, RunTimeToEmpty=%.0f s",
+           marke, runtime_s);
+
+  // P-05: das 2,5-s-Budget dieses Lesezyklus (LOOP_BUDGET_MS) ist an dieser
+  // Stelle weitgehend verbraucht. defer() schiebt den eigentlichen
+  // Schreibzugriff (zwei Control-Transfer + Readback, shutdown_return())
+  // in den naechsten Loop-Durchlauf, unter einer eigenen LoopBudget-Klammer
+  // EINZELAKTION -- keine Wartezeit auf den Router (D-11): der Shutdown
+  // Delay selbst ist dessen Halt-Zeit.
+  this->defer("shutdown_return", [this, ausloeser]() {
+    UpsHidComponent::LoopBudget budget(this, UpsHidComponent::LoopBudget::Art::EINZELAKTION);
+    // D-05: der Readback von 0x09 in shutdown_return() ist der einzige
+    // Merker "bereits ausgeloest" -- kein NVS-Merker (P-08). melde_ergebnis()
+    // schaltet die Flanke danach ab.
+    const bool ok = this->shutdown_return(ausloeser);
+    this->shutdown_return_flanke_.melde_ergebnis(ok);
+  });
 }
 
 // Additional protocol access method

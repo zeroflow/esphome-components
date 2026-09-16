@@ -19,6 +19,8 @@ CONF_PROTOCOL = "protocol"
 CONF_FALLBACK_NOMINAL_VOLTAGE = "fallback_nominal_voltage"
 CONF_UPS_HID_ID = "ups_hid_id"
 CONF_STAGE4_AUTO_REBOOT = "stage4_auto_reboot"
+CONF_SHUTDOWN_RETURN = "shutdown_return"
+CONF_AUTO_TRIGGER = "auto_trigger"
 
 # Known UPS vendor IDs for validation
 KNOWN_VENDOR_IDS = {
@@ -183,6 +185,17 @@ CONFIG_SCHEMA = cv.All(
             # und die Selbstbegrenzung im NVS (RebootBudget, hoechstens zwei je Ausfall
             # und drei je 24 h) unveraendert wirksam.
             cv.Optional(CONF_STAGE4_AUTO_REBOOT, default=False): cv.boolean,
+            # shutdown_return-Automatik (R2-R4, 06-CONTEXT.md): bei der steigenden
+            # Flanke von (auf Batterie UND Low Battery) setzt das ESP den
+            # USV-internen Countdown selbst ab. Standard aus, aus demselben Grund
+            # wie CONF_STAGE4_AUTO_REBOOT oben (P-04) -- ein automatisches
+            # Abschalten des USV-Ausgangs darf nicht stillschweigend zur
+            # Voreinstellung werden.
+            cv.Optional(CONF_SHUTDOWN_RETURN, default={}): cv.Schema(
+                {
+                    cv.Optional(CONF_AUTO_TRIGGER, default=False): cv.boolean,
+                }
+            ),
             # Manual USB IDs are now primarily for troubleshooting when auto-detection fails
             cv.Optional(CONF_USB_VENDOR_ID): cv.hex_uint16_t,
             cv.Optional(CONF_USB_PRODUCT_ID): cv.hex_uint16_t,
@@ -208,7 +221,8 @@ async def to_code(config):
 
     cg.add(var.set_simulation_mode(config[CONF_SIMULATION_MODE]))
     cg.add(var.set_stage4_auto_reboot(config[CONF_STAGE4_AUTO_REBOOT]))
-    
+    cg.add(var.set_shutdown_return_auto_trigger(config[CONF_SHUTDOWN_RETURN][CONF_AUTO_TRIGGER]))
+
     # USB IDs are now optional - only set if provided for troubleshooting
     if CONF_USB_VENDOR_ID in config:
         cg.add(var.set_usb_vendor_id(config[CONF_USB_VENDOR_ID]))
