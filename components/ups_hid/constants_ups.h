@@ -256,8 +256,13 @@ namespace voltage {
 namespace defaults {
     static constexpr int CYBERPOWER_SHUTDOWN_DELAY_SEC = 60;
     static constexpr int CYBERPOWER_STARTUP_DELAY_SEC = 120;
-    static constexpr int EATON_SHUTDOWN_DELAY_SEC = 20;
-    static constexpr int EATON_STARTUP_DELAY_SEC = 30;
+    // EATON_SHUTDOWN_DELAY_SEC/EATON_STARTUP_DELAY_SEC (20/30) sind entfallen
+    // (06-02, F-06/D-03): sie waren NUT-Treibervorgaben, keine Geraetewerte,
+    // und ersetzten den Rohwert -1 ("kein Countdown") unsichtbar durch einen
+    // erfundenen Schein-Countdown. protocol_eaton.cpp liefert seither den
+    // Rohwert mit Gueltigkeitsmarke (ConfigData::delay_shutdown_valid/
+    // delay_start_valid); die ESP-lokalen Sollwerte fuer shutdown_return()
+    // stehen in shutdown_return_vorgaben (shutdown_return.h).
     static constexpr int REBOOT_TIMER_DEFAULT = -10;
     static constexpr uint16_t AUTO_DETECT_VENDOR_ID = 0;
     static constexpr uint16_t AUTO_DETECT_PRODUCT_ID = 0;

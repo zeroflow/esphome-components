@@ -365,6 +365,20 @@ namespace esphome
         return shutdown_return_berechne(get_shutdown_delay_setpoint(), get_start_delay_setpoint());
       }
 
+      // shutdown.stop-Gegenstueck zu shutdown_return() (R6): schreibt -1 auf
+      // 0x09 und 0x0A (beide Versuche, auch wenn der erste scheitert; D-15).
+      bool shutdown_return_cancel();
+
+      // true, wenn das aktive Protokoll einen echten Countdown-Readback ohne
+      // Vorgabe-Ersatz hat (P-03) -- heute nur Eaton. Wird im Loop-Task nach
+      // jedem erfolgreichen Lesezyklus aktualisiert (update()).
+      bool shutdown_return_supported() const { return shutdown_return_supported_.load(std::memory_order_relaxed); }
+
+      // true genau dann, wenn ein Abschalt-Countdown laeuft: das Protokoll
+      // unterstuetzt den Readback, der zuletzt gelesene Wert ist gueltig und
+      // ungleich shutdown_return_vorgaben::KEIN_COUNTDOWN (D-05/D-08).
+      bool shutdown_return_countdown_running() const;
+
       // Sensor registration methods (conditional on platform availability)
 #ifdef USE_SENSOR      
       void register_sensor(sensor::Sensor *sens, const std::string &type);
@@ -608,6 +622,18 @@ namespace esphome
       // hier -- diese Member sind nur der Laufzeitwert.
       std::atomic<int32_t> shutdown_delay_setpoint_s_{shutdown_return_vorgaben::SHUTDOWN_DELAY_SEC};
       std::atomic<int32_t> start_delay_setpoint_s_{shutdown_return_vorgaben::START_DELAY_SEC};
+
+      // true, sobald active_protocol_->supports_shutdown_return() im letzten
+      // erfolgreichen Lesezyklus true war (P-03). Atomar, weil shutdown_return()
+      // ueber die Button-/Number-Pfade auch aus einem anderen Task als dem
+      // Loop-Task erreichbar sein kann und dabei niemals direkt auf
+      // active_protocol_ zugreifen darf (das ist Eigentum des Loop-Tasks).
+      std::atomic<bool> shutdown_return_supported_{false};
+
+      // Liest read_delay_countdowns() und uebernimmt das Ergebnis sofort in
+      // ups_data_.config (unter data_mutex_) samt Gueltigkeitsmarken und
+      // Log-Zeile (R7). anlass geht nur ins Log ein ("shutdown_return"/"cancel").
+      void shutdown_return_readback_(const char *anlass);
 
       // Clean architecture members
       std::unique_ptr<IUsbTransport> transport_;
@@ -980,6 +1006,15 @@ namespace esphome
       virtual bool set_shutdown_delay(int seconds) { return false; }
       virtual bool set_start_delay(int seconds) { return false; }
       virtual bool set_reboot_delay(int seconds) { return false; }
+
+      // shutdown.return (06-02, P-03): nur Protokolle mit einem echten
+      // Countdown-Readback ohne Vorgabe-Ersatz duerfen shutdown_return/Cancel/
+      // die Automatik (06-04) und die neuen NUT-Werte (06-05) anbieten -- heute
+      // nur Eaton. Vorgabe false haelt APC/CyberPower/Generic HID aussen vor.
+      virtual bool supports_shutdown_return() const { return false; }
+      // Liest 0x09/0x0A als Rohwert (Restsekunden, -1 = kein Countdown).
+      // Liefert nur true, wenn BEIDE Werte gelesen werden konnten.
+      virtual bool read_delay_countdowns(int32_t &shutdown_s, int32_t &start_s) { return false; }
 
       // Low battery threshold (NUT: battery.charge.low). Writes to the device,
       // so it belongs behind an explicit control, never in read_data().

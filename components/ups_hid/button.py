@@ -27,10 +27,10 @@ TEST_ACTIONS = {
     "ups_stop": "ups_stop"
 }
 
-# shutdown.return (R1), 06-02 Aufgabe 1. "cancel" (R6) kommt in Aufgabe 2 hinzu,
-# sobald shutdown_return_cancel() existiert.
+# shutdown.return (R1, Aufgabe 1) und Cancel (R6, Aufgabe 2).
 POWER_ACTIONS = {
     "shutdown_return": "shutdown_return",
+    "cancel": "cancel",
 }
 
 # Support exactly one of beeper_action, test_action, power_action

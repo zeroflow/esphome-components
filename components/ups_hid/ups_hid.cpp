@@ -219,6 +219,11 @@ void UpsHidComponent::update() {
   if (read_ups_data()) {
     update_sensors();
 
+    // shutdown_return (06-02, P-03): das Protokoll gerade jetzt gefragt, nicht
+    // gecacht -- ein Protokollwechsel (discard_protocol_on_device_change())
+    // soll sofort wirken, nicht erst nach dem naechsten Poll.
+    shutdown_return_supported_.store(active_protocol_->supports_shutdown_return(), std::memory_order_relaxed);
+
     // Erst jetzt gilt das Protokoll als bewaehrt. Frueher stand das in
     // detect_protocol(): eine Erkennung beweist aber nur, dass ein einziger Report
     // geantwortet hat -- dass dieses Protokoll die Daten dieses Geraets auch wirklich
@@ -2447,12 +2452,16 @@ namespace {
 // nicht seinen Moment -- eine Nennspannung wird nicht falsch, weil der Bus haengt, und
 // sie ungueltig zu machen waere Rauschen, kein Befund.
 PayloadGroup klassifiziere_sensor(const std::string &type) {
+  // UPS_DELAY_SHUTDOWN/UPS_DELAY_START sind seit 06-02 (P-13) hier bewusst
+  // NICHT mehr aufgefuehrt: sie zeigen den Countdown-Readback (Rohwert inkl.
+  // -1), also einen laufenden Messwert, keine Geraetekonfiguration mehr.
+  // UPS_DELAY_REBOOT bleibt -- er hat seit 06-02 Aufgabe 3 keinen Verbraucher
+  // mehr und ist unveraendert eine Konfigurationsgroesse.
   if (type == sensor_type::BATTERY_VOLTAGE_NOMINAL || type == sensor_type::INPUT_VOLTAGE_NOMINAL ||
       type == sensor_type::OUTPUT_VOLTAGE_NOMINAL || type == sensor_type::INPUT_TRANSFER_LOW ||
       type == sensor_type::INPUT_TRANSFER_HIGH || type == sensor_type::BATTERY_RUNTIME_LOW ||
       type == sensor_type::BATTERY_CHARGE_LOW || type == sensor_type::BATTERY_CHARGE_LOW_SETTING ||
       type == sensor_type::BATTERY_CHARGE_LOW_DELTA || type == sensor_type::UPS_REALPOWER_NOMINAL ||
-      type == sensor_type::UPS_DELAY_SHUTDOWN || type == sensor_type::UPS_DELAY_START ||
       type == sensor_type::UPS_DELAY_REBOOT) {
     return PayloadGroup::IDENTITAET;
   }
@@ -2580,9 +2589,11 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.battery.runtime_low;
     } else if (type == sensor_type::UPS_REALPOWER_NOMINAL && !std::isnan(ups_data_.power.realpower_nominal)) {
       value = ups_data_.power.realpower_nominal;
-    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && !std::isnan(ups_data_.config.delay_shutdown)) {
+    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && ups_data_.config.delay_shutdown_valid) {
+      // Rohwert inkl. -1 (P-13, D-03): der Sensor zeigt den Countdown-Readback,
+      // keine Vorgabe-Ersetzung mehr -- siehe protocol_eaton.cpp parse_delay_shutdown_report().
       value = ups_data_.config.delay_shutdown;
-    } else if (type == sensor_type::UPS_DELAY_START && !std::isnan(ups_data_.config.delay_start)) {
+    } else if (type == sensor_type::UPS_DELAY_START && ups_data_.config.delay_start_valid) {
       value = ups_data_.config.delay_start;
     } else if (type == sensor_type::UPS_DELAY_REBOOT && !std::isnan(ups_data_.config.delay_reboot)) {
       value = ups_data_.config.delay_reboot;
@@ -2883,6 +2894,39 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
     return false;
   }
 
+  // Sperren (06-02, Aufgabe 2), in dieser Reihenfolge, alle vor der Berechnung:
+  // nur unterstuetzte Protokolle (P-03), nur frische Daten (P-02), und nur
+  // ohne bereits laufenden Countdown (D-05) -- sonst schriebe ein zweiter
+  // Tastendruck mitten in einen laufenden Countdown hinein.
+  if (!shutdown_return_supported()) {
+    ESP_LOGW(TAG, "shutdown_return (%s): Protokoll unterstuetzt keinen Countdown-Readback (P-03)", marke);
+    return false;
+  }
+
+  if (!ups_data_fresh()) {
+    ESP_LOGW(TAG, "shutdown_return (%s): Daten veraltet", marke);
+    return false;
+  }
+
+  int16_t readback_delay_shutdown;
+  bool readback_delay_shutdown_valid;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    readback_delay_shutdown = ups_data_.config.delay_shutdown;
+    readback_delay_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+  }
+
+  if (!readback_delay_shutdown_valid) {
+    ESP_LOGW(TAG, "shutdown_return (%s): Readback 0x09 unbekannt", marke);
+    return false;
+  }
+  if (readback_delay_shutdown != shutdown_return_vorgaben::KEIN_COUNTDOWN) {
+    ESP_LOGW(TAG,
+             "shutdown_return (%s): Countdown laeuft bereits (0x09=%d s) -- es wird nichts geschrieben (D-05)",
+             marke, readback_delay_shutdown);
+    return false;
+  }
+
   ShutdownReturnWerte werte = get_shutdown_return_werte();
   if (werte.ablehnung) {
     ESP_LOGE(TAG, "shutdown_return (%s) abgelehnt: %s", marke, werte.ablehnung);
@@ -2897,14 +2941,13 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
            "0x09=%d s (E-01 %s)",
            marke, werte.wert_0x0a, werte.wert_0x09, shutdown_return_vorgaben::VARIANTE);
 
+  bool erfolg = true;
   if (!active_protocol_->set_start_delay(werte.wert_0x0a)) {
     ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeStartup 0x0A fehlgeschlagen -- nichts weiter "
                   "geschrieben",
              marke);
-    return false;
-  }
-
-  if (!active_protocol_->set_shutdown_delay(werte.wert_0x09)) {
+    erfolg = false;
+  } else if (!active_protocol_->set_shutdown_delay(werte.wert_0x09)) {
     ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeShutdown 0x09 fehlgeschlagen -- nehme "
                   "DelayBeforeStartup 0x0A zurueck (P-06)",
              marke);
@@ -2912,12 +2955,109 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
       ESP_LOGW(TAG, "shutdown_return (%s): Ruecknahme von DelayBeforeStartup 0x0A ebenfalls fehlgeschlagen",
                marke);
     }
+    erfolg = false;
+  }
+
+  // Sofortiger Readback (R7) -- im Erfolgs- und im Fehlerfall, damit Sperre,
+  // FSD (06-03) und Sensoren den neuen Stand sehen, ohne den naechsten Poll
+  // abzuwarten.
+  shutdown_return_readback_("shutdown_return");
+
+  if (!erfolg) {
     return false;
   }
 
   ESP_LOGW(TAG, "shutdown_return (%s): erfolgreich geschrieben (0x0A=%d s, 0x09=%d s)", marke, werte.wert_0x0a,
            werte.wert_0x09);
   return true;
+}
+
+bool UpsHidComponent::shutdown_return_cancel() {
+  if (!shutdown_return_supported() || !active_protocol_ || !is_connected()) {
+    ESP_LOGW(TAG, "shutdown_return_cancel: kein aktives Protokoll, nicht verbunden oder Protokoll ohne "
+                  "Countdown-Readback (P-03)");
+    return false;
+  }
+
+  // P-07: nur pruefen, wenn die Daten frisch genug sind, um eine Aussage zu
+  // tragen -- ohne frische Daten waere die Ablehnung selbst unbegruendet.
+  if (ups_data_fresh()) {
+    bool ablehnen;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      ablehnen = ups_data_.config.delay_shutdown_valid && ups_data_.config.delay_start_valid &&
+                 ups_data_.config.delay_shutdown == shutdown_return_vorgaben::KEIN_COUNTDOWN &&
+                 ups_data_.config.delay_start != shutdown_return_vorgaben::KEIN_COUNTDOWN &&
+                 !ups_data_.power.output_voltage_valid();
+    }
+    if (ablehnen) {
+      ESP_LOGE(TAG, "shutdown_return_cancel: Abbruch abgelehnt: der Ausgang ist aus und wartet auf das "
+                    "Wiedereinschalten -- -1 auf 0x0A liesse ihn aus (P-07)");
+      return false;
+    }
+  }
+
+  // Reihenfolge 0x09 zuerst, weil der Abschalt-Countdown zuerst gestoppt
+  // werden muss; NUT shutdown.stop schreibt ebenfalls zuerst 0x09.
+  ESP_LOGW(TAG, "shutdown_return_cancel: schreibe -1 nach 0x09 und 0x0A");
+  bool ok_shutdown = active_protocol_->set_shutdown_delay(shutdown_return_vorgaben::KEIN_COUNTDOWN);
+  bool ok_start = active_protocol_->set_start_delay(shutdown_return_vorgaben::KEIN_COUNTDOWN);
+  shutdown_return_readback_("cancel");
+
+  if (ok_shutdown && ok_start) {
+    ESP_LOGW(TAG, "shutdown_return_cancel: erfolgreich abgebrochen (0x09=-1, 0x0A=-1)");
+  } else {
+    ESP_LOGE(TAG, "shutdown_return_cancel: Schreiben von 0x09 und/oder 0x0A fehlgeschlagen (0x09 ok=%d, 0x0A "
+                  "ok=%d)",
+             ok_shutdown, ok_start);
+  }
+  return ok_shutdown && ok_start;
+}
+
+bool UpsHidComponent::shutdown_return_countdown_running() const {
+  if (!shutdown_return_supported()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return ups_data_.config.delay_shutdown_valid &&
+         ups_data_.config.delay_shutdown != shutdown_return_vorgaben::KEIN_COUNTDOWN;
+}
+
+void UpsHidComponent::shutdown_return_readback_(const char *anlass) {
+  if (!active_protocol_) {
+    ESP_LOGW(TAG, "shutdown_return_readback_ (%s): kein aktives Protokoll", anlass);
+    return;
+  }
+
+  int32_t shutdown_s = 0;
+  int32_t start_s = 0;
+  if (!active_protocol_->read_delay_countdowns(shutdown_s, start_s)) {
+    ESP_LOGW(TAG, "shutdown_return_readback_ (%s): Readback fehlgeschlagen", anlass);
+    return;
+  }
+
+  // Wie in den Parsern (protocol_eaton.cpp parse_delay_*_report()): auf
+  // int16_t geklemmt, Gueltigkeitsfeld nur bei Wert im erwarteten Bereich.
+  bool shutdown_valid = (shutdown_s >= -1 && shutdown_s <= 32767);
+  bool start_valid = (start_s >= -1 && start_s <= 32767);
+  int16_t shutdown_clamped;
+  int16_t start_clamped;
+
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (shutdown_valid) {
+      ups_data_.config.delay_shutdown = static_cast<int16_t>(shutdown_s);
+      ups_data_.config.delay_shutdown_valid = true;
+    }
+    if (start_valid) {
+      ups_data_.config.delay_start = static_cast<int16_t>(start_s);
+      ups_data_.config.delay_start_valid = true;
+    }
+    shutdown_clamped = ups_data_.config.delay_shutdown;
+    start_clamped = ups_data_.config.delay_start;
+  }
+
+  ESP_LOGI(TAG, "Readback nach %s: 0x09=%d s, 0x0A=%d s", anlass, shutdown_clamped, start_clamped);
 }
 
 // Additional protocol access method

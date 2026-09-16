@@ -112,8 +112,9 @@ void UpsHidButton::press_action() {
 
     if (power_action_ == power::ACTION_SHUTDOWN_RETURN) {
       success = parent_->shutdown_return(ShutdownReturnAusloeser::MANUELL);
+    } else if (power_action_ == power::ACTION_CANCEL) {
+      success = parent_->shutdown_return_cancel();
     } else {
-      // power::ACTION_CANCEL kommt erst in Aufgabe 2 hinzu (shutdown_return_cancel()).
       ESP_LOGE(BUTTON_TAG, "Unknown power action: %s", power_action_.c_str());
       return;
     }

@@ -62,6 +62,12 @@ class EatonProtocol : public UpsProtocolBase {
   bool set_start_delay(int seconds) override;
   bool set_reboot_delay(int seconds) override;
 
+  // shutdown.return (06-02, P-03): nur Eaton hat einen echten
+  // Countdown-Readback ohne Vorgabe-Ersatz (D-05). APC/CyberPower/Generic HID
+  // bleiben bei der Basisklassen-Vorgabe (false).
+  bool supports_shutdown_return() const override { return true; }
+  bool read_delay_countdowns(int32_t &shutdown_s, int32_t &start_s) override;
+
  private:
   // Report-IDs, an denen detect() und detect_slice() das Geraet festmachen.
   // Definition in protocol_eaton.cpp.

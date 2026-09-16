@@ -11,6 +11,14 @@ struct ConfigData {
   int16_t delay_shutdown{-1};          // Shutdown delay (seconds, -1 = not set)
   int16_t delay_start{-1};             // Start delay (seconds, -1 = not set)
   int16_t delay_reboot{-1};            // Reboot delay (seconds, -1 = not set)
+
+  // Gueltigkeitsmarken fuer delay_shutdown/delay_start (P-02, D-03, 06-02):
+  // ein wegen des Loop-Zeitbudgets uebersprungenes 0x09 laesst den Vorgabewert
+  // -1 stehen und saehe sonst wie "kein Countdown" aus, obwohl schlicht nicht
+  // gelesen wurde -- ohne diese Marke waere das nicht unterscheidbar. Erst
+  // true, sobald der jeweilige Report tatsaechlich erfolgreich gelesen wurde.
+  bool delay_shutdown_valid{false};
+  bool delay_start_valid{false};
   
   // Beeper configuration
   std::string beeper_status{};         // Current beeper status

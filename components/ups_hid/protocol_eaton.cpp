@@ -986,18 +986,23 @@ void EatonProtocol::parse_delay_shutdown_report(const HidReport &report, UpsData
 
   // Path: UPS.PowerSummary.DelayBeforeShutdown, Type: Feature, ReportID: 0x09, Offset: 0, Size: 32
 
-  // NUT debug: ReportID: 0x09, Value: -1 (but NUT output shows ups.delay.shutdown: 20)
-  // This suggests NUT does additional processing/conversion
-  // Data format: [ID, delay_low, delay_high] - 16-bit signed little endian
+  // Rohwert ohne Ersatz (F-06/D-03): -1 heisst "kein Countdown laeuft", jeder
+  // andere Wert im int16_t-Bereich sind Restsekunden bis zum Abschalten. Die
+  // frueher hier verwendeten 20/30 s waren NUT-Treibervorgaben (usbhid-ups
+  // DEFAULT_OFFDELAY/-ONDELAY), keine Geraeteeigenschaft -- sie verdeckten
+  // einen laufenden Countdown als vermeintlich unveraenderten Zustand.
   int32_t delay_raw = static_cast<int32_t>(report.data[1] | (report.data[2] << 8 ) | (report.data[3] << 16 ) | (report.data[4] << 24 ));
 
-  if (delay_raw == -1) {
-    // When disabled, use NUT default for Eaton (DEFAULT_OFFDELAY = 20)
-    data.config.delay_shutdown = defaults::EATON_SHUTDOWN_DELAY_SEC;
-    ESP_LOGD(EATON_TAG, "UPS delay shutdown: %d seconds (default, raw: %d)", defaults::EATON_SHUTDOWN_DELAY_SEC, delay_raw);
+  if (delay_raw >= -1 && delay_raw <= 32767) {
+    data.config.delay_shutdown = static_cast<int16_t>(delay_raw);
+    data.config.delay_shutdown_valid = true;
+    if (delay_raw == -1) {
+      ESP_LOGD(EATON_TAG, "Countdown DelayBeforeShutdown: kein Countdown (raw: %d)", delay_raw);
+    } else {
+      ESP_LOGI(EATON_TAG, "Countdown DelayBeforeShutdown: %d s", data.config.delay_shutdown);
+    }
   } else {
-    data.config.delay_shutdown = delay_raw;
-    ESP_LOGI(EATON_TAG, "UPS delay shutdown: %d seconds (raw: %d)", data.config.delay_shutdown, delay_raw);
+    ESP_LOGW(EATON_TAG, "DelayBeforeShutdown ausserhalb des erwarteten Bereichs, verworfen (raw: %d)", delay_raw);
   }
 }
 
@@ -1011,19 +1016,19 @@ void EatonProtocol::parse_delay_start_report(const HidReport &report, UpsData &d
 
   // Path: UPS.PowerSummary.DelayBeforeStartup, Type: Feature, ReportID: 0x0a, Offset: 0, Size: 32
 
-  // NUT debug: ReportID: 0x0a, Value: -1 (but NUT output shows ups.delay.start: 30)
-  // This suggests NUT does additional processing/conversion
-  // Data format: [ID, delay_low, delay_high] - 16-bit signed little endian
-  //int16_t delay_raw = static_cast<int16_t>(report.data[1] | (report.data[2] << 8));
+  // Rohwert ohne Ersatz (F-06/D-03): siehe parse_delay_shutdown_report() oben.
   int32_t delay_raw = static_cast<int32_t>(report.data[1] | (report.data[2] << 8 ) | (report.data[3] << 16 ) | (report.data[4] << 24 ));
 
-  if (delay_raw == -1) {
-    // When disabled, use NUT default for Eaton (DEFAULT_ONDELAY = 30)
-    data.config.delay_start = defaults::EATON_STARTUP_DELAY_SEC;
-    ESP_LOGD(EATON_TAG, "UPS delay start: %d seconds (default, raw: %d)", defaults::EATON_STARTUP_DELAY_SEC, delay_raw);
+  if (delay_raw >= -1 && delay_raw <= 32767) {
+    data.config.delay_start = static_cast<int16_t>(delay_raw);
+    data.config.delay_start_valid = true;
+    if (delay_raw == -1) {
+      ESP_LOGD(EATON_TAG, "Countdown DelayBeforeStartup: kein Countdown (raw: %d)", delay_raw);
+    } else {
+      ESP_LOGI(EATON_TAG, "Countdown DelayBeforeStartup: %d s", data.config.delay_start);
+    }
   } else {
-    data.config.delay_start = delay_raw;
-    ESP_LOGI(EATON_TAG, "UPS delay start: %d seconds (raw: %d)", data.config.delay_start, delay_raw);
+    ESP_LOGW(EATON_TAG, "DelayBeforeStartup ausserhalb des erwarteten Bereichs, verworfen (raw: %d)", delay_raw);
   }
 }
 
@@ -1673,6 +1678,31 @@ bool EatonProtocol::set_start_delay(int seconds) {
     ESP_LOGW(EATON_TAG, "Failed to set start delay: %s", esp_err_to_name(ret));
     return false;
   }
+}
+
+// shutdown.return (06-02): liest 0x09/0x0A als Rohwert, unabhaengig von
+// read_data()'s Lesezyklus -- shutdown_return()/shutdown_return_cancel()
+// brauchen den Stand *nach* ihrem eigenen Schreibzugriff, nicht erst beim
+// naechsten Poll (R7). Liefert nur true, wenn BEIDE Reports gelesen werden
+// konnten -- ein halber Readback waere fuer die Sperrlogik (D-05) unbrauchbar.
+bool EatonProtocol::read_delay_countdowns(int32_t &shutdown_s, int32_t &start_s) {
+  HidReport shutdown_report;
+  HidReport start_report;
+
+  if (!read_hid_report(DELAY_SHUTDOWN_REPORT_ID, shutdown_report) || shutdown_report.data.size() < 5) {
+    ESP_LOGW(EATON_TAG, "read_delay_countdowns: DelayBeforeShutdown 0x09 nicht lesbar");
+    return false;
+  }
+  if (!read_hid_report(DELAY_START_REPORT_ID, start_report) || start_report.data.size() < 5) {
+    ESP_LOGW(EATON_TAG, "read_delay_countdowns: DelayBeforeStartup 0x0A nicht lesbar");
+    return false;
+  }
+
+  shutdown_s = static_cast<int32_t>(shutdown_report.data[1] | (shutdown_report.data[2] << 8) |
+                                     (shutdown_report.data[3] << 16) | (shutdown_report.data[4] << 24));
+  start_s = static_cast<int32_t>(start_report.data[1] | (start_report.data[2] << 8) |
+                                  (start_report.data[3] << 16) | (start_report.data[4] << 24));
+  return true;
 }
 
 bool EatonProtocol::set_reboot_delay(int seconds) {
