@@ -2683,9 +2683,13 @@ void UpsHidComponent::update_sensors() {
   }
 #endif
   
-  // Update control number components. This loop used to be empty, so the
-  // entities never showed the value the device actually holds - only whatever
-  // the user last wrote.
+  // Update control number components. Dieser Loop spiegelte frueher auch die
+  // drei Delay-Numbers aus dem Readback zurueck -- seit 06-02 (D-01/D-02/P-10)
+  // sind shutdown/start/reboot ESP-lokale Sollwerte im NVS, kein Abbild eines
+  // Geraetewerts mehr. Der Countdown-Rohwert steht seither ausschliesslich im
+  // Sensor "UPS Delay Shutdown"/"UPS Delay Start" (update_sensors() oben).
+  // Nur NUMBER_BATTERY_CHARGE_LOW ist weiterhin ein echter USB-Schreibwert und
+  // bekommt seinen Readback hier.
 #ifdef USE_NUMBER
   for (auto* control_number : control_numbers_) {
     if (control_number == nullptr) {
@@ -2693,13 +2697,9 @@ void UpsHidComponent::update_sensors() {
     }
     switch (control_number->get_number_type()) {
       case NUMBER_DELAY_SHUTDOWN:
-        control_number->update_value(ups_data_.config.delay_shutdown);
-        break;
       case NUMBER_DELAY_START:
-        control_number->update_value(ups_data_.config.delay_start);
-        break;
       case NUMBER_DELAY_REBOOT:
-        control_number->update_value(ups_data_.config.delay_reboot);
+        // ESP-lokaler Sollwert, kein Readback (P-10).
         break;
       case NUMBER_BATTERY_CHARGE_LOW:
         control_number->update_value(ups_data_.battery.charge_low);

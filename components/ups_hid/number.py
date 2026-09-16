@@ -5,6 +5,8 @@ import esphome.config_validation as cv
 from esphome.components import number
 from esphome.const import (
     CONF_DEVICE_CLASS,
+    CONF_INITIAL_VALUE,
+    CONF_RESTORE_VALUE,
     CONF_TYPE,
     CONF_UNIT_OF_MEASUREMENT,
     DEVICE_CLASS_BATTERY,
@@ -32,6 +34,15 @@ NumberType = ups_hid_ns.enum("NumberType")
 # Per-type entity metadata and range. These are defaults only; anything the user
 # sets in YAML wins. They must NOT be schema defaults - a schema default makes the
 # key always present, so the per-type value could never apply.
+#
+# shutdown/start/reboot sind seit 06-02 (D-01) ESP-lokale Sollwerte im NVS, keine
+# USB-Schreibwerte mehr -- initial_value ist ihr Startwert, wenn restore_value
+# nichts liefert (frischer Flash oder restore_value: false). Der Wert fuer
+# "start" (30) muss mit shutdown_return_vorgaben::START_DELAY_SEC
+# (shutdown_return.h, E-01-Variante "pause") uebereinstimmen -- eine C++-Header-
+# Konstante laesst sich hier nicht importieren, daher die doppelte Pflege samt
+# Verweis. battery_charge_low bleibt ein echter USB-Schreibwert und bekommt
+# kein initial_value.
 NUMBER_TYPES = {
     "shutdown": {
         "enum": NumberType.NUMBER_DELAY_SHUTDOWN,
@@ -40,6 +51,7 @@ NUMBER_TYPES = {
         "min_value": 0,
         "max_value": 600,
         "step": 10,
+        "initial_value": 60,
     },
     "start": {
         "enum": NumberType.NUMBER_DELAY_START,
@@ -48,6 +60,7 @@ NUMBER_TYPES = {
         "min_value": 0,
         "max_value": 600,
         "step": 10,
+        "initial_value": 30,  # shutdown_return_vorgaben::START_DELAY_SEC, Variante "pause"
     },
     "reboot": {
         "enum": NumberType.NUMBER_DELAY_REBOOT,
@@ -66,6 +79,9 @@ NUMBER_TYPES = {
         "step": 1,
     },
 }
+
+# Typen, die shutdown/start/reboot als ESP-lokale Sollwerte fuehren (D-01/D-02).
+_LOKALE_SOLLWERT_TYPEN = ("shutdown", "start", "reboot")
 
 # The delay types keep their old spelling so existing configurations that use
 # `delay_type:` keep working; `type:` is the general key.
@@ -108,6 +124,7 @@ _TYPE_DEFAULT_KEYS = {
     "min_value": ("min_value", _RANGE_VALIDATOR),
     "max_value": ("max_value", _RANGE_VALIDATOR),
     "step": ("step", cv.positive_float),
+    "initial_value": (CONF_INITIAL_VALUE, cv.float_),
 }
 
 # Selbsttest beim Laden der Komponente, gemeinsam mit sensor.py und binary_sensor.py.
@@ -115,8 +132,36 @@ validate_type_defaults("number.py", "NUMBER_TYPES", NUMBER_TYPES, _TYPE_DEFAULT_
 
 
 def _apply_type_defaults(config):
-    """Fill unit, device class and range from NUMBER_TYPES unless the user set them."""
+    """Fill unit, device class, range and initial_value from NUMBER_TYPES unless the user set them."""
     return apply_type_defaults(config, NUMBER_TYPES, _TYPE_DEFAULT_KEYS)
+
+
+def _validate_local_setpoint_keys(config):
+    """restore_value/initial_value sind nur fuer die ESP-lokalen Delay-Sollwerte gueltig (D-01)."""
+    ist_lokal = config[CONF_TYPE] in _LOKALE_SOLLWERT_TYPEN
+
+    if not ist_lokal:
+        if CONF_RESTORE_VALUE in config or CONF_INITIAL_VALUE in config:
+            raise cv.Invalid(
+                f"'{CONF_RESTORE_VALUE}'/'{CONF_INITIAL_VALUE}' sind nur fuer die ESP-lokalen "
+                "Delay-Sollwerte (shutdown/start/reboot) gueltig"
+            )
+        return config
+
+    # Vorgabe true, hier statt als Schema-Default gesetzt (wie NUMBER_TYPES) --
+    # sonst waere der Schluessel bei battery_charge_low immer vorhanden und der
+    # obige Riegel schluege staendig an.
+    if CONF_RESTORE_VALUE not in config:
+        config[CONF_RESTORE_VALUE] = True
+
+    if CONF_INITIAL_VALUE in config:
+        value = config[CONF_INITIAL_VALUE]
+        if not (config["min_value"] <= value <= config["max_value"]):
+            raise cv.Invalid(
+                f"'{CONF_INITIAL_VALUE}' ({value}) muss zwischen min_value "
+                f"({config['min_value']}) und max_value ({config['max_value']}) liegen"
+            )
+    return config
 
 
 CONFIG_SCHEMA = cv.All(
@@ -131,10 +176,13 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional("min_value"): cv.float_range(min=0, max=7200),
             cv.Optional("max_value"): cv.float_range(min=0, max=7200),
             cv.Optional("step"): cv.positive_float,
+            cv.Optional(CONF_RESTORE_VALUE): cv.boolean,
+            cv.Optional(CONF_INITIAL_VALUE): cv.float_,
         }
     ),
     _resolve_type,
     _apply_type_defaults,
+    _validate_local_setpoint_keys,
 )
 
 
@@ -150,3 +198,8 @@ async def to_code(config):
     cg.add(var.set_parent(ups_hid))
     cg.add(var.set_number_type(NUMBER_TYPES[config[CONF_TYPE]]["enum"]))
     cg.add(ups_hid.register_control_number(var))
+
+    if config[CONF_TYPE] in _LOKALE_SOLLWERT_TYPEN:
+        cg.add(var.set_restore_value(config.get(CONF_RESTORE_VALUE, True)))
+        if CONF_INITIAL_VALUE in config:
+            cg.add(var.set_initial_value(config[CONF_INITIAL_VALUE]))
