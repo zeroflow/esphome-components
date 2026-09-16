@@ -496,7 +496,8 @@ void NutServerComponent::handle_list_var(NutClient &client, const std::string &a
     "output.voltage", "output.voltage.nominal",
     "output.frequency.nominal",
     "ups.load", "ups.realpower.nominal", "ups.power.nominal",
-    "ups.beeper.status", "ups.delay.shutdown", "ups.delay.start"
+    "ups.beeper.status", "ups.delay.shutdown", "ups.delay.start",
+    "ups.timer.shutdown", "ups.timer.start"
   };
   
   for (const auto &var : variables) {
@@ -679,6 +680,11 @@ void NutServerComponent::handle_password(NutClient &client, const std::string &a
 void NutServerComponent::handle_fsd(NutClient &client, const std::string &args) {
   // FSD (Forced Shutdown) - this is a critical command
   // For now, just acknowledge but don't actually shutdown
+  //
+  // D-10 (06-03): dieses Kommando bleibt absichtlich wirkungslos. FSD in
+  // ups.status (siehe get_ups_status()) entsteht ausschliesslich aus dem
+  // USV-Readback des Abschalt-Countdowns -- ein Client-FSD hier schaltet
+  // nichts, es wird nur quittiert (T-06-31).
   ESP_LOGW(TAG, "FSD (Forced Shutdown) command received from client");
   send_response(client, "OK FSD-SET\n");
 }
@@ -886,12 +892,36 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "ups.beeper.status" && !ups_data.config.beeper_status.empty()) {
       return ups_data.config.beeper_status;
     }
-    // -1 is the component's "not read" marker, not a NUT value - suppress it.
-    if (var_name == "ups.delay.shutdown" && ups_data.config.delay_shutdown >= 0) {
-      return std::to_string(ups_data.config.delay_shutdown);
-    }
-    if (var_name == "ups.delay.start" && ups_data.config.delay_start >= 0) {
-      return std::to_string(ups_data.config.delay_start);
+    // P-11 (06-03, D-03): NUT-Treibersemantik (drivers/mge-hid.c) -- ups.delay.*
+    // ist der Sollwert, den shutdown.return schreiben wuerde (kein
+    // Konfigurationsspeicher dafuer in der USV), ups.timer.* ist der
+    // Rohwert-Readback des laufenden Countdowns inkl. -1 (kein Countdown).
+    // Der aeltere Zweig unten (Vorgabe-Ersatz auf Sensorbasis) gilt nur noch
+    // fuer Protokolle ohne echten Countdown-Readback (P-03, heute alle
+    // ausser Eaton) -- die Korrektur des frueheren Kommentars "-1 is the
+    // component's not read marker": das war schon vor 06-03 falsch, -1 ist
+    // ein gueltiger, vom Deskriptor selbst deklarierter Wert (D-03).
+    if (ups_hid_->shutdown_return_supported()) {
+      if (var_name == "ups.delay.shutdown" || var_name == "ups.delay.start") {
+        auto werte = ups_hid_->get_shutdown_return_werte();
+        if (werte.ablehnung == nullptr) {
+          if (var_name == "ups.delay.shutdown") return std::to_string(werte.wert_0x09);
+          return std::to_string(werte.wert_0x0a);
+        }
+      }
+      if (var_name == "ups.timer.shutdown" && ups_data.config.delay_shutdown_valid) {
+        return std::to_string(ups_data.config.delay_shutdown);
+      }
+      if (var_name == "ups.timer.start" && ups_data.config.delay_start_valid) {
+        return std::to_string(ups_data.config.delay_start);
+      }
+    } else {
+      if (var_name == "ups.delay.shutdown" && ups_data.config.delay_shutdown >= 0) {
+        return std::to_string(ups_data.config.delay_shutdown);
+      }
+      if (var_name == "ups.delay.start" && ups_data.config.delay_start >= 0) {
+        return std::to_string(ups_data.config.delay_start);
+      }
     }
   }
   
@@ -1056,7 +1086,15 @@ std::string NutServerComponent::get_ups_status() const {
   if (!ups_data_fresh()) {
     return "";
   }
-  
+
+  // D-10: FSD entsteht ausschliesslich aus dem USV-Readback 0x09 != -1 --
+  // kein NUT-Client kann es ueber SET/INSTCMD/FSD ausloesen (handle_fsd() hat
+  // keine Wirkung), und es ueberlebt einen ESP-Neustart, weil die USV die
+  // Quelle ist, nicht das ESP. upsmon faehrt bei FSD sofort herunter; sowohl
+  // die Automatik (06-03, R2-R4) als auch ein manuelles shutdown_return (T1)
+  // melden es auf demselben Weg.
+  const bool fsd = ups_hid_->shutdown_return_countdown_running();
+
   std::string status;
   if (ups_hid_->is_online()) {
     status = "OL";  // Online
@@ -1078,7 +1116,11 @@ std::string NutServerComponent::get_ups_status() const {
     if (!status.empty()) status += " ";
     status += "ALARM";  // Alarm condition
   }
-  
+
+  if (fsd) {
+    status = status.empty() ? "FSD" : "FSD " + status;
+  }
+
   return status;
 }
 

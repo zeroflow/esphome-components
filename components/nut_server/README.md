@@ -99,6 +99,10 @@ regardless of authentication state.
 | `INSTCMD <ups> <cmd>` | Execute instant command | Yes* |
 | `FSD <ups>` | Acknowledged only (`OK FSD-SET`) — does not actually trigger a shutdown | Yes* |
 
+FSD appears in `ups.status` while the UPS shutdown countdown (`DelayBeforeShutdown`
+readback != -1) is running — set only by the UPS itself (manual `shutdown.return` or
+the automatic trigger), never by a client's `FSD` command above.
+
 *Only enforced when a password is configured (empty password = no authentication).
 
 ### Data Freshness
@@ -152,10 +156,18 @@ The following NUT variables are exposed based on available UPS data:
   - `CHRG` - Charging
   - `TEST` - Test in progress
   - `ALARM` - Alarm condition
+  - `FSD` - Forced shutdown in progress (shutdown countdown running on the UPS
+    itself, see the FSD command note above); prefixed, e.g. `FSD OB LB`
 
 ### Configuration
-- `ups.delay.shutdown` - Shutdown delay in seconds
-- `ups.delay.start` - Startup delay in seconds
+- `ups.delay.shutdown` - Shutdown delay in seconds: the value `shutdown.return`
+  would write (setpoint), not the countdown itself
+- `ups.delay.start` - Startup delay in seconds: same, the value `shutdown.return`
+  would write
+- `ups.timer.shutdown` - Shutdown countdown readback in seconds; -1 means no
+  countdown is running (Eaton only)
+- `ups.timer.start` - Startup countdown readback in seconds; -1 means no
+  countdown is running (Eaton only)
 
 ## Client Connection Examples
 
