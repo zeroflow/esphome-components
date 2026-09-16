@@ -45,6 +45,9 @@ TEXT_SENSOR_TYPES = [
     # (auto/boot/manuell/abbruch, "keiner" seit dem Start). Vor dem ersten
     # SET_REPORT veroeffentlicht, das ESP stirbt mit dem Power-Cycle mit.
     "shutdown_return_source",
+    # R7 (06-04): Ergebnis des letzten shutdown_return()/shutdown_return_cancel()-
+    # Aufrufs mit gesendeten Werten und Readback, auch bei Ablehnung mit Grund.
+    "shutdown_return_result",
 ]
 
 

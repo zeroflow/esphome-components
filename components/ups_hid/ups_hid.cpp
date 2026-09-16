@@ -1368,11 +1368,21 @@ void UpsHidComponent::publish_recovery_state() {
 #endif
 }
 
-// D-13 (06-04): Diagnose-Entities des Power-Cycles. Gerufen unbedingt aus
-// update() (nach dem Boot steht "keiner" in HA) und zusaetzlich unmittelbar
-// aus shutdown_return()/shutdown_return_cancel() VOR dem ersten SET_REPORT
-// (P-15) -- das ESP stirbt mit dem Power-Cycle mit, die Entity muss also
-// laengst draussen sein.
+// R7 (06-04): printf-artiger Formatter fuer shutdown_return_ergebnis_.
+// vsnprintf schreibt immer nullterminiert, auch wenn der Puffer nicht reicht
+// (HA begrenzt Textzustaende ohnehin auf 255 Zeichen).
+void UpsHidComponent::setze_shutdown_return_ergebnis_(const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vsnprintf(shutdown_return_ergebnis_, sizeof(shutdown_return_ergebnis_), format, args);
+  va_end(args);
+}
+
+// D-13/R7 (06-04): Diagnose-Entities des Power-Cycles. Gerufen unbedingt aus
+// update() (nach dem Boot steht "keiner"/"kein Vorgang seit dem Start" in HA)
+// und zusaetzlich unmittelbar aus shutdown_return()/shutdown_return_cancel()
+// VOR dem ersten SET_REPORT bzw. sofort danach (P-15) -- das ESP stirbt mit
+// dem Power-Cycle mit, die Entities muessen also laengst draussen sein.
 void UpsHidComponent::publish_shutdown_return_state_() {
 #ifdef USE_TEXT_SENSOR
   auto quelle_it = text_sensors_.find(text_sensor_type::SHUTDOWN_RETURN_SOURCE);
@@ -1381,6 +1391,36 @@ void UpsHidComponent::publish_shutdown_return_state_() {
     // Nur bei Aenderung senden, dasselbe Muster wie publish_recovery_state().
     if (!quelle_it->second->has_state() || quelle_it->second->state != state) {
       quelle_it->second->publish_state(state);
+    }
+  }
+
+  auto ergebnis_it = text_sensors_.find(text_sensor_type::SHUTDOWN_RETURN_RESULT);
+  if (ergebnis_it != text_sensors_.end() && ergebnis_it->second != nullptr) {
+    const std::string state(shutdown_return_ergebnis_);
+    if (!ergebnis_it->second->has_state() || ergebnis_it->second->state != state) {
+      ergebnis_it->second->publish_state(state);
+    }
+  }
+#endif
+
+#ifdef USE_SENSOR
+  auto runtime_it = sensors_.find(sensor_type::SHUTDOWN_RETURN_RUNTIME);
+  if (runtime_it != sensors_.end() && runtime_it->second != nullptr && !std::isnan(shutdown_return_runtime_s_)) {
+    // Nur bei Aenderung senden -- NAN bleibt unveroeffentlicht (kein
+    // erfundener Messwert vor dem ersten Aufruf), dasselbe Muster wie oben.
+    if (!runtime_it->second->has_state() || runtime_it->second->state != shutdown_return_runtime_s_) {
+      runtime_it->second->publish_state(shutdown_return_runtime_s_);
+    }
+  }
+#endif
+
+#ifdef USE_BINARY_SENSOR
+  auto warnung_it = binary_sensors_.find(binary_sensor_type::SHUTDOWN_RETURN_WARNING);
+  if (warnung_it != binary_sensors_.end() && warnung_it->second != nullptr) {
+    // !has_state() greift beim allerersten Aufruf aus update() nach dem Boot --
+    // damit steht "false" in HA, statt dass die Entity unbekannt bleibt.
+    if (!warnung_it->second->has_state() || warnung_it->second->state != shutdown_return_r8_warnung_) {
+      warnung_it->second->publish_state(shutdown_return_r8_warnung_);
     }
   }
 #endif
@@ -2528,11 +2568,15 @@ PayloadGroup klassifiziere_sensor(const std::string &type) {
   // Ausfall den Befund traegt, an welcher Stufe die Leiter haengt -- die Vorgabe "nicht
   // eingetragen = Messwert" wuerde sie sonst ausgerechnet dann veralten lassen, wenn sie
   // gebraucht wird.
+  // SHUTDOWN_RETURN_RUNTIME (D-13, 06-04) gehoert aus demselben Grund hierher:
+  // publish_shutdown_return_state_() veroeffentlicht sie eigenstaendig, nicht
+  // update_sensors() -- ein Ausfall darf diese Diagnose-Entity nicht veralten.
   if (type == sensor_type::SECONDS_SINCE_LAST_READ || type == sensor_type::USB_DEVICES ||
       type == sensor_type::FREE_HEAP_INTERNAL || type == sensor_type::USB_RECOVERY_CYCLES ||
       type == sensor_type::USB_RECOVERY_REBOOTS || type == sensor_type::RECOVERY_ERRORS_STAGE1 ||
       type == sensor_type::RECOVERY_ERRORS_STAGE2 || type == sensor_type::RECOVERY_ERRORS_STAGE3 ||
-      type == sensor_type::RECOVERY_ERRORS_STAGE4 || type == sensor_type::REBOOT_WINDOW_REMAINING) {
+      type == sensor_type::RECOVERY_ERRORS_STAGE4 || type == sensor_type::REBOOT_WINDOW_REMAINING ||
+      type == sensor_type::SHUTDOWN_RETURN_RUNTIME) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;
@@ -2544,7 +2588,12 @@ PayloadGroup klassifiziere_sensor(const std::string &type) {
 // Tabelle je Entity-Art, und USB_RECOVERY_GIVEN_UP als Gruppe D festzuhalten ist die
 // einzige Stelle, die diese Absicht fuer binary_sensor ueberhaupt dokumentiert.
 [[maybe_unused]] PayloadGroup klassifiziere_binary_sensor(const std::string &type) {
-  if (type == binary_sensor_type::USB_RECOVERY_GIVEN_UP) {
+  // SHUTDOWN_RETURN_WARNING (R8, 06-04) gehoert wie USB_RECOVERY_GIVEN_UP
+  // hierher: publish_shutdown_return_state_() veroeffentlicht sie
+  // eigenstaendig, nicht update_sensors(). OUTPUT_ON bleibt bewusst aussen
+  // vor -- sie ist ein echter Momentanwert aus ups_data_ (D-14), keine
+  // Diagnose ueber die Komponente selbst.
+  if (type == binary_sensor_type::USB_RECOVERY_GIVEN_UP || type == binary_sensor_type::SHUTDOWN_RETURN_WARNING) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;
@@ -2565,7 +2614,7 @@ PayloadGroup klassifiziere_text_sensor(const std::string &type) {
   // den Nutzdaten-Entities zu veralten.
   if (type == text_sensor_type::USB_STATE || type == text_sensor_type::LAST_RECOVERY ||
       type == text_sensor_type::LAST_RECOVERY_REASON || type == text_sensor_type::PROTOCOL ||
-      type == text_sensor_type::SHUTDOWN_RETURN_SOURCE) {
+      type == text_sensor_type::SHUTDOWN_RETURN_SOURCE || type == text_sensor_type::SHUTDOWN_RETURN_RESULT) {
     return PayloadGroup::DIAGNOSE;
   }
   return PayloadGroup::MESSWERT;
@@ -2692,6 +2741,21 @@ void UpsHidComponent::update_sensors() {
       // "aufgegeben" stammt nicht aus ups_data_, sondern aus der Erholungsbuchfuehrung
       // und wird ausschliesslich von publish_recovery_state() gefuehrt.
       continue;
+    } else if (type == binary_sensor_type::SHUTDOWN_RETURN_WARNING) {
+      // Wie USB_RECOVERY_GIVEN_UP: der Wert stammt aus dem letzten
+      // shutdown_return()-Aufruf, nicht aus ups_data_, und wird ausschliesslich
+      // von publish_shutdown_return_state_() gefuehrt (R8, 06-04).
+      continue;
+    } else if (type == binary_sensor_type::OUTPUT_ON) {
+      // D-14: der tatsaechliche Ausgangszustand aus Output Voltage (Report
+      // 0x0E, P-12). Kein NAN-Zustand fuer binary_sensor (siehe
+      // publish_payload_staleness()) -- deshalb hier ausdruecklich auslassen,
+      // solange noch nie eine Ausgangsspannung gelesen wurde, statt
+      // faelschlich "aus" zu veroeffentlichen.
+      if (std::isnan(ups_data_.power.output_voltage)) {
+        continue;
+      }
+      state = ups_data_.power.output_voltage_valid();
     }
 
     sensor->publish_state(state);
@@ -2950,6 +3014,8 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
 
   if (!active_protocol_ || !is_connected()) {
     ESP_LOGW(TAG, "shutdown_return (%s): kein aktives Protokoll oder nicht verbunden", marke);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): kein aktives Protokoll oder nicht verbunden", marke);
+    publish_shutdown_return_state_();
     return false;
   }
 
@@ -2959,11 +3025,16 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
   // Tastendruck mitten in einen laufenden Countdown hinein.
   if (!shutdown_return_supported()) {
     ESP_LOGW(TAG, "shutdown_return (%s): Protokoll unterstuetzt keinen Countdown-Readback (P-03)", marke);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): Protokoll unterstuetzt keinen Countdown-Readback (P-03)",
+                                     marke);
+    publish_shutdown_return_state_();
     return false;
   }
 
   if (!ups_data_fresh()) {
     ESP_LOGW(TAG, "shutdown_return (%s): Daten veraltet", marke);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): Daten veraltet", marke);
+    publish_shutdown_return_state_();
     return false;
   }
 
@@ -2977,18 +3048,25 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
 
   if (!readback_delay_shutdown_valid) {
     ESP_LOGW(TAG, "shutdown_return (%s): Readback 0x09 unbekannt", marke);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): Readback 0x09 unbekannt", marke);
+    publish_shutdown_return_state_();
     return false;
   }
   if (readback_delay_shutdown != shutdown_return_vorgaben::KEIN_COUNTDOWN) {
     ESP_LOGW(TAG,
              "shutdown_return (%s): Countdown laeuft bereits (0x09=%d s) -- es wird nichts geschrieben (D-05)",
              marke, readback_delay_shutdown);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): Countdown laeuft bereits (0x09=%d s)", marke,
+                                     readback_delay_shutdown);
+    publish_shutdown_return_state_();
     return false;
   }
 
   ShutdownReturnWerte werte = get_shutdown_return_werte();
   if (werte.ablehnung) {
     ESP_LOGE(TAG, "shutdown_return (%s) abgelehnt: %s", marke, werte.ablehnung);
+    setze_shutdown_return_ergebnis_("abgelehnt (%s): %s", marke, werte.ablehnung);
+    publish_shutdown_return_state_();
     return false;
   }
   if (werte.warnung) {
@@ -3031,10 +3109,12 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
   publish_shutdown_return_state_();
 
   bool erfolg = true;
+  const char *fehlerschritt = nullptr;
   if (!active_protocol_->set_start_delay(werte.wert_0x0a)) {
     ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeStartup 0x0A fehlgeschlagen -- nichts weiter "
                   "geschrieben",
              marke);
+    fehlerschritt = "Schreiben von DelayBeforeStartup 0x0A fehlgeschlagen";
     erfolg = false;
   } else if (!active_protocol_->set_shutdown_delay(werte.wert_0x09)) {
     ESP_LOGE(TAG, "shutdown_return (%s): Schreiben von DelayBeforeShutdown 0x09 fehlgeschlagen -- nehme "
@@ -3044,6 +3124,7 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
       ESP_LOGW(TAG, "shutdown_return (%s): Ruecknahme von DelayBeforeStartup 0x0A ebenfalls fehlgeschlagen",
                marke);
     }
+    fehlerschritt = "Schreiben von DelayBeforeShutdown 0x09 fehlgeschlagen, DelayBeforeStartup 0x0A zurueckgenommen";
     erfolg = false;
   }
 
@@ -3052,9 +3133,51 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
   // abzuwarten.
   shutdown_return_readback_("shutdown_return");
 
+  // R7: Ergebnis mit gesendeten Werten und Readback -- erst jetzt gebaut, weil
+  // shutdown_return_readback_() oben die aktuellen Readback-Werte erst
+  // schreibt. "?" statt einer Zahl, wenn der Readback selbst nicht lesbar war.
+  int16_t rb_shutdown;
+  int16_t rb_start;
+  bool rb_shutdown_valid;
+  bool rb_start_valid;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    rb_shutdown = ups_data_.config.delay_shutdown;
+    rb_start = ups_data_.config.delay_start;
+    rb_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+    rb_start_valid = ups_data_.config.delay_start_valid;
+  }
+  char rb_shutdown_teil[8];
+  char rb_start_teil[8];
+  if (rb_shutdown_valid) {
+    snprintf(rb_shutdown_teil, sizeof(rb_shutdown_teil), "%d", rb_shutdown);
+  } else {
+    snprintf(rb_shutdown_teil, sizeof(rb_shutdown_teil), "?");
+  }
+  if (rb_start_valid) {
+    snprintf(rb_start_teil, sizeof(rb_start_teil), "%d", rb_start);
+  } else {
+    snprintf(rb_start_teil, sizeof(rb_start_teil), "?");
+  }
+  char readback_teil[40];
+  snprintf(readback_teil, sizeof(readback_teil), "0x09=%s, 0x0A=%s", rb_shutdown_teil, rb_start_teil);
+  char runtime_teil[24];
+  if (std::isnan(shutdown_return_runtime_s_)) {
+    snprintf(runtime_teil, sizeof(runtime_teil), "unbekannt");
+  } else {
+    snprintf(runtime_teil, sizeof(runtime_teil), "%.0f s", shutdown_return_runtime_s_);
+  }
+
   if (!erfolg) {
+    setze_shutdown_return_ergebnis_("fehlgeschlagen (%s): %s; Readback %s", marke, fehlerschritt, readback_teil);
+    publish_shutdown_return_state_();
     return false;
   }
+
+  setze_shutdown_return_ergebnis_("ok (%s): 0x0A=%d s, 0x09=%d s gesendet; Readback %s; RunTimeToEmpty %s%s",
+                                   marke, werte.wert_0x0a, werte.wert_0x09, readback_teil, runtime_teil,
+                                   shutdown_return_r8_warnung_ ? "; R8-Warnung" : "");
+  publish_shutdown_return_state_();
 
   ESP_LOGW(TAG, "shutdown_return (%s): erfolgreich geschrieben (0x0A=%d s, 0x09=%d s)", marke, werte.wert_0x0a,
            werte.wert_0x09);
@@ -3065,6 +3188,9 @@ bool UpsHidComponent::shutdown_return_cancel() {
   if (!shutdown_return_supported() || !active_protocol_ || !is_connected()) {
     ESP_LOGW(TAG, "shutdown_return_cancel: kein aktives Protokoll, nicht verbunden oder Protokoll ohne "
                   "Countdown-Readback (P-03)");
+    setze_shutdown_return_ergebnis_(
+        "abgelehnt (abbruch): kein aktives Protokoll, nicht verbunden oder Protokoll ohne Countdown-Readback");
+    publish_shutdown_return_state_();
     return false;
   }
 
@@ -3082,6 +3208,9 @@ bool UpsHidComponent::shutdown_return_cancel() {
     if (ablehnen) {
       ESP_LOGE(TAG, "shutdown_return_cancel: Abbruch abgelehnt: der Ausgang ist aus und wartet auf das "
                     "Wiedereinschalten -- -1 auf 0x0A liesse ihn aus (P-07)");
+      setze_shutdown_return_ergebnis_(
+          "abgelehnt (abbruch): Ausgang aus, wartet auf Wiedereinschalten (P-07)");
+      publish_shutdown_return_state_();
       return false;
     }
   }
@@ -3100,13 +3229,47 @@ bool UpsHidComponent::shutdown_return_cancel() {
   bool ok_start = active_protocol_->set_start_delay(shutdown_return_vorgaben::KEIN_COUNTDOWN);
   shutdown_return_readback_("cancel");
 
+  // R7: Ergebnis mit Readback -- wie in shutdown_return(), erst nach dem
+  // Readback gebaut, "?" bei nicht lesbaren Feldern.
+  int16_t rb_shutdown_c;
+  int16_t rb_start_c;
+  bool rb_shutdown_valid_c;
+  bool rb_start_valid_c;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    rb_shutdown_c = ups_data_.config.delay_shutdown;
+    rb_start_c = ups_data_.config.delay_start;
+    rb_shutdown_valid_c = ups_data_.config.delay_shutdown_valid;
+    rb_start_valid_c = ups_data_.config.delay_start_valid;
+  }
+  char rb_shutdown_teil_c[8];
+  char rb_start_teil_c[8];
+  if (rb_shutdown_valid_c) {
+    snprintf(rb_shutdown_teil_c, sizeof(rb_shutdown_teil_c), "%d", rb_shutdown_c);
+  } else {
+    snprintf(rb_shutdown_teil_c, sizeof(rb_shutdown_teil_c), "?");
+  }
+  if (rb_start_valid_c) {
+    snprintf(rb_start_teil_c, sizeof(rb_start_teil_c), "%d", rb_start_c);
+  } else {
+    snprintf(rb_start_teil_c, sizeof(rb_start_teil_c), "?");
+  }
+  char readback_teil_c[40];
+  snprintf(readback_teil_c, sizeof(readback_teil_c), "0x09=%s, 0x0A=%s", rb_shutdown_teil_c, rb_start_teil_c);
+
   if (ok_shutdown && ok_start) {
     ESP_LOGW(TAG, "shutdown_return_cancel: erfolgreich abgebrochen (0x09=-1, 0x0A=-1)");
+    setze_shutdown_return_ergebnis_("ok (abbruch): -1 gesendet; Readback %s", readback_teil_c);
   } else {
     ESP_LOGE(TAG, "shutdown_return_cancel: Schreiben von 0x09 und/oder 0x0A fehlgeschlagen (0x09 ok=%d, 0x0A "
                   "ok=%d)",
              ok_shutdown, ok_start);
+    setze_shutdown_return_ergebnis_(
+        "fehlgeschlagen (abbruch): Schreiben von 0x09 und/oder 0x0A fehlgeschlagen (0x09 ok=%d, 0x0A ok=%d); "
+        "Readback %s",
+        ok_shutdown, ok_start, readback_teil_c);
   }
+  publish_shutdown_return_state_();
   return ok_shutdown && ok_start;
 }
 

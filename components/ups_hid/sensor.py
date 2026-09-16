@@ -244,6 +244,15 @@ SENSOR_TYPES = {
         "state_class": STATE_CLASS_MEASUREMENT,
         "accuracy_decimals": 0,
     },
+    # R7/R8/D-04 (06-04): RunTimeToEmpty im Moment des letzten
+    # shutdown_return()-Aufrufs, in Sekunden. state_class: measurement, weil der
+    # Wert bei jedem neuen Aufruf springt statt zu wachsen -- kein Zaehler.
+    "shutdown_return_runtime": {
+        "unit": UNIT_SECOND,
+        "device_class": DEVICE_CLASS_DURATION,
+        "state_class": STATE_CLASS_MEASUREMENT,
+        "accuracy_decimals": 0,
+    },
 }
 
 

@@ -28,6 +28,7 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 #include <string>
 #include <mutex>
 #include <atomic>
+#include <cstdarg>
 
 #ifdef USE_ESP32
 #include "esp_err.h"
@@ -686,6 +687,17 @@ namespace esphome
       std::atomic<uint32_t> shutdown_return_zeitpunkt_ms_{0};
       std::atomic<bool> shutdown_return_seit_start_{false};
       ShutdownReturnAusloeser shutdown_return_letzter_ausloeser_{ShutdownReturnAusloeser::KEINER};
+
+      // R7 (06-04): Ergebnis des letzten shutdown_return()/shutdown_return_cancel()-
+      // Aufrufs als Freitext, gesendete Werte und Readback eingeschlossen -- auch
+      // bei Ablehnung mit Grund. Feste Groesse statt std::string: HA begrenzt
+      // Textzustaende ohnehin auf 255 Zeichen, ein fester Puffer macht die
+      // Obergrenze im Code sichtbar statt implizit bei publish_state().
+      char shutdown_return_ergebnis_[192]{"kein Vorgang seit dem Start"};
+
+      // printf-artiger Formatter fuer shutdown_return_ergebnis_ -- vsnprintf in
+      // den Puffer, immer nullterminiert, auch bei Abschneiden.
+      void setze_shutdown_return_ergebnis_(const char *format, ...);
 
       // Veroeffentlicht Ausloeser/Zeitpunkt (Aufgabe 1) sowie Ergebnis,
       // Restlaufzeit und R8-Warnung (Aufgabe 2) als Diagnose-Entities.

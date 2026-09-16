@@ -55,6 +55,20 @@ BINARY_SENSOR_TYPES = {
     "usb_recovery_given_up": {
         "device_class": DEVICE_CLASS_PROBLEM,
     },
+    # R8/D-04 (06-04): Shutdown Delay war beim letzten shutdown_return()-Aufruf
+    # >= RunTimeToEmpty -- die Batterie reicht womoeglich nicht bis zur
+    # Abschaltung. Wie usb_recovery_given_up stammt der Wert nicht aus den
+    # USV-Daten, sondern aus dem Laufzeitzustand von shutdown_return().
+    "shutdown_return_warning": {
+        "device_class": DEVICE_CLASS_PROBLEM,
+    },
+    # D-14 (06-04): der tatsaechliche Ausgangszustand aus Output Voltage
+    # (Report 0x0E, P-12) -- "online" (Eingangsspannung) sagt nichts darueber,
+    # ob der Ausgang selbst an ist. Outlet [1] (Main Outlet) hat im Deskriptor
+    # kein eigenes SwitchOnOff (F-11), Output Voltage ist die einzige Quelle.
+    "output_on": {
+        "device_class": DEVICE_CLASS_POWER,
+    },
 }
 
 

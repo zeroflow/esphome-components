@@ -459,6 +459,11 @@ namespace sensor_type {
     // nicht aus update_sensors(): sie wird gerade im Ausfall gebraucht, wo
     // update_sensors() nie laeuft.
     static constexpr const char* REBOOT_WINDOW_REMAINING = "reboot_window_remaining";
+    // R7/R8/D-04 (06-04): RunTimeToEmpty im Moment des letzten
+    // shutdown_return()-Aufrufs, in Sekunden (Pitfall 1: get_runtime_minutes()
+    // liefert Minuten, hier wird in Sekunden veroeffentlicht). NAN, solange
+    // noch kein Aufruf stattfand oder RunTimeToEmpty dabei unbekannt war.
+    static constexpr const char* SHUTDOWN_RETURN_RUNTIME = "shutdown_return_runtime";
 }
 
 // ==================== Binary Sensor Type Identifiers ====================
@@ -477,6 +482,18 @@ namespace binary_sensor_type {
     // aus ups_data_, sondern aus der Erholungsbuchfuehrung -- update_sensors() laesst
     // ihn deshalb ausdruecklich aus.
     static constexpr const char* USB_RECOVERY_GIVEN_UP = "usb_recovery_given_up";
+    // R8/D-04 (06-04): Shutdown Delay war beim letzten shutdown_return()-Aufruf
+    // >= RunTimeToEmpty -- die Batterie reicht womoeglich nicht bis zur
+    // Abschaltung. Wie USB_RECOVERY_GIVEN_UP kein Wert aus ups_data_, sondern
+    // Laufzeitzustand von shutdown_return().
+    static constexpr const char* SHUTDOWN_RETURN_WARNING = "shutdown_return_warning";
+    // D-14 (06-04): der tatsaechliche Ausgangszustand, aus Output Voltage
+    // (Report 0x0E, P-12) -- "online" (ONLINE/ON_BATTERY) sagt nichts darueber,
+    // ob der Ausgang selbst an ist (F-08, Outlet [1] hat kein eigenes
+    // SwitchOnOff im Deskriptor). Anders als ONLINE/ON_BATTERY/LOW_BATTERY/
+    // CHARGING kommt der Wert unveraendert aus ups_data_.power, siehe
+    // update_sensors().
+    static constexpr const char* OUTPUT_ON = "output_on";
 }
 
 // ==================== Text Sensor Type Identifiers ====================
@@ -511,6 +528,12 @@ namespace text_sensor_type {
     // SET_REPORT veroeffentlicht -- das ESP stirbt mit, sobald der Countdown
     // ablaeuft, und die HA-Entity ist deshalb der einzige Beobachtungskanal (P-15).
     static constexpr const char* SHUTDOWN_RETURN_SOURCE = "shutdown_return_source";
+    // R7 (06-04): Ergebnis des letzten shutdown_return()/shutdown_return_cancel()-
+    // Aufrufs mit gesendeten Werten und Readback -- auch bei Ablehnung (laufender
+    // Countdown, veraltete Daten, E-01-Ablehnung) mit Grund. Wie
+    // SHUTDOWN_RETURN_SOURCE vor dem ersten SET_REPORT bzw. sofort danach
+    // veroeffentlicht (P-15).
+    static constexpr const char* SHUTDOWN_RETURN_RESULT = "shutdown_return_result";
 }
 
 // ==================== Veraltungsmarke der Nutzdaten-Entities (V1) ====================
