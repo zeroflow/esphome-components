@@ -104,44 +104,42 @@ ups_hid:
   update_interval: 30s           # Polling interval (5s-60s)
   protocol: auto                 # Protocol: auto, apc, cyberpower, generic
   simulation_mode: false         # Testing without UPS hardware
-  usb_recovery: false            # Stufen 3 und 4 der Erholung (Port-Zyklus, Neustart)
+  stage4_auto_reboot: false      # Stufe 4 der Erholung: selbstbegrenzter Neustart
 ```
 
-#### `usb_recovery` — Port-Zyklus und automatischer Neustart (Standard: `false`)
+#### `stage4_auto_reboot` — selbstbegrenzter Neustart (Standard: `false`)
 
-Schaltet die beiden tiefsten Stufen der Erholungsleiter frei.
+Schaltet die letzte, eingriffsstaerkste Stufe der Erholungsleiter frei: einen
+`App.safe_reboot()` des ESP32, ausschliesslich fuer diese Stufe.
 
-**Stufe 3** schaltet den USB-Root-Port ab und wieder ein — die Software-Entsprechung des
-Umsteckens und der **einzige oeffentliche Weg**, einen dauerhaft eingereihten
-EP0-Transfer wieder loszuwerden: `usb_host_endpoint_halt()`, `_flush()` und `_clear()`
-lehnen Endpunktadresse 0 ausdruecklich ab (`usbh.c:197-207`).
+Die Stufen 1 (Protokoll neu erkennen, 60 s Sperrfrist, hoechstens zwei Anlaeufe) und 2
+(Geraet schliessen und neu oeffnen, 90 s Sperrfrist, hoechstens zwei Anlaeufe) laufen
+unabhaengig von diesem Schalter und sind immer aktiv (`RECOVERY_POLICY` in `ups_hid.h`).
 
-**Stufe 4** ist der letzte Ausweg: ein `App.safe_reboot()` des ESP32. Sie laeuft an, wenn
-Stufe 3 den Bus nicht zurueckgebracht hat, wenn Stufe 3 im Transport festsitzt und nicht
-mehr beauftragbar ist, oder nach 30 min ohne einen erfolgreichen Lesezyklus. Sie haengt am
-selben Schalter, und das ist keine Bequemlichkeit: ihr Hauptausloeser ist der Fehlausgang
-der Stufe 3, und ihr Mittel ist der eingriffsstaerkste der ganzen Leiter.
+**Stufe 3** ist seit der Entkopplung (edb5a03) **kein YAML-Schluessel mehr**, sondern der
+Compile-Zeit-Guard `UPS_HID_ENABLE_PORT_POWER_CYCLE` in `ups_hid.h` (aktuell `1`, gesetzt
+in 1da7663) — kein YAML-Feld und kein `cg.add_define()` kann ihn setzen. Sie schaltet den
+USB-Root-Port ab und wieder ein und wirkt damit **am ESP32-Ende, nicht an der USV**: das
+Loeschen von `HPRT.prtpwr` laesst den eigenen Host-Controller das Geraet als weg ansehen,
+der Stack raeumt darauf den festsitzenden EP0-Transfer weg (`EPn_HALT_FLUSH → EP0_FLUSH →
+EP0_DEQUEUE → EP0_CLEAR`, siehe `docs/hid-robustheit/pruefung-stufe3-stackwirkung.md` im
+Projekt-Repo `zeroflow/eaton-ellipse-eco-hid`). Einen echten VBUS-Abfall am Root-Port gibt
+es auf dieser Hardware **nicht**: Messung M1 ist durchgefuehrt und durchgefallen, VBUS
+bleibt konstant bei 4,8 V. Restrisiko F4 bleibt offen: ob die USV nach dem
+Wiedereinschalten sauber zurueckkommt, ist aus den lokalen Quellen fuer diese Hardware
+nicht entscheidbar; der Fehlausgang ist aber belegt harmlos (Timeout → Antrag bei Stufe 4,
+kein eigener Neustart).
 
-Die Stufen 1 (Protokoll neu erkennen) und 2 (Geraet schliessen und neu oeffnen) laufen
-unabhaengig von diesem Schalter und sind immer aktiv.
+**Stufe 4** haengt allein an `stage4_auto_reboot` und ist von Stufe 3 unabhaengig. Sie
+laeuft an bei:
+- erschoepfter Stufe 2 (zwei Anlaeufe zu je 90 s, rund 3-4 min ohne Lesezyklus),
+- einem Antrag von Stufe 3 ueber `stage3_reboot_request()` — nur moeglich, wenn der Guard
+  oben gesetzt ist,
+- oder 30 min ohne einen erfolgreichen Lesezyklus (`STAGE4_TRIGGER_MS`/
+  `STAGE4_TRIGGER_INTERVALS`, unabhaengig von Stufe 2 und 3).
 
-**Warum der Standard `false` ist.** Die Messungen **M1 bis M3** aus
-`docs/hid-robustheit.md`, Abschnitt 8, sind noch nicht gemacht:
-
-| # | Frage | Was sie entscheidet |
-|---|---|---|
-| M1 | Feuert der Disconnect beim Abschalten auf dieser Hardware ueberhaupt? | Bleibt er aus, traegt die Massnahme nicht |
-| M2 | Kommt das Geraet nach dem Einschalten zurueck? | Wirksamkeit der Stufe |
-| M3 | Faellt VBUS wirklich nicht? | Ob die Geraeteseite mit zurueckgesetzt wird |
-
-Dass `DISCONNINT` beim Loeschen von `PRTPWR` feuert, belegt kein Datenblatt, sondern nur
-ein Kommentar von Espressif (`hcd_dwc.c:1233`). Und ohne `otg_io_conf` ist `PRTPWR` ein
-reines Registerbit ohne Ausgang (`usb_phy.c:129-131`) — VBUS faellt nicht, die Massnahme
-bildet nur die **Host-Haelfte** des Umsteckens nach.
-
-Faellt der Zyklus auf der eigenen Hardware durch, laeuft er ins Leere — und ein
-Erholungszyklus, der ins Leere laeuft, ist schlimmer als keiner: sein Fehlausgang ist ein
-Neustart. **Erst messen, dann einschalten.**
+Der Standard bleibt trotzdem `false`: es ist der eingriffsstaerkste Schritt der ganzen
+Leiter, bewusst pro Installation einzuschalten und nicht stillschweigend Voreinstellung.
 
 #### Die Selbstbegrenzung der Stufe 4
 
@@ -167,6 +165,12 @@ Zeitquelle, und nach einem Neustart faengt `millis()` bei 0 an. Die tatsaechlich
 verstrichene Zeit ist damit immer **groesser** als die gemessene (die Bootdauer fehlt),
 der Fehler geht also ausschliesslich in die sichere Richtung.
 
+Das 24-h-Fenster wird bei **jedem Poll** neu berechnet — auch im gesunden Betrieb, nicht
+erst im Ausfall — und ueberlebt jeden geordneten Neustart (OTA, Neustart-Knopf): der Hook
+`on_safe_shutdown()` schreibt die aufgelaufene Fensterzeit vor `App.safe_reboot()` ins
+NVS. Ungeordnete Neustarts (Stromausfall, Reset-Taster, eine Watchdog-Panik) gehen daran
+vorbei und verwerfen die Fensterlaufzeit — die Reichweite des Hooks, keine Nachlaessigkeit.
+
 **Zwei Sperren stehen vor dem Neustart:**
 
 - **Ein echtes `LB` darf nicht verlorengehen.** Meldet die USV gerade Low Battery, laeuft
@@ -191,20 +195,34 @@ rekonstruieren, das nach dem Neustart weg war — genau das soll nicht wieder pa
 |---|---|---|
 | `usb_state` | `text_sensor` | Grund des USB-Zustands im Klartext, dazu `conn= proto= rd= det= cyc= rec=<Stufe>/<1>/<2>/<3>/<Neustarts>`. Ein `!` heisst „ein Control-Transfer haengt dauerhaft", ein `?` heisst „Stufe 4 hat aufgegeben" |
 | `last_recovery` | `text_sensor` | Der Zustand unmittelbar vor dem letzten automatischen Neustart. Kommt aus dem NVS und ueberlebt ihn |
+| `last_recovery_reason` | `text_sensor` | Kurze, stabile Marke desselben Fehlergrunds fuer HA-Automatisierungen: `transport_disconnected`, `no_transport`, `time_budget`, `client_task_stuck`, `lib_task_stuck` oder `none`. `last_recovery` traegt den vollen Freitext, dieser Wortlaut aendert sich nicht mehr |
 | `usb_recovery_given_up` | `binary_sensor` | Stufe 4 wollte neu starten und durfte nicht — die Leiter ist zu Ende. Der richtige Ort fuer eine Benachrichtigung |
-| `usb_recovery_cycles` | `sensor` | Wie oft Stufe 3 den Root-Port stromlos geschaltet hat |
+| `usb_recovery_cycles` | `sensor` | Wie oft Stufe 3 den Root-Port abgeschaltet und wieder eingeschaltet hat — die Wirkung liegt im ESP32-Host-Stack (siehe oben), nicht in einem VBUS-Abfall |
 | `usb_recovery_reboots` | `sensor` | Wie oft sich die Bruecke selbst neu gestartet hat. Der einzige Zaehler der Komponente aus dem NVS — ein Zaehler im RAM koennte genau dieses Ereignis nicht zaehlen |
+| `recovery_errors_stage1` | `sensor` | Anlaeufe der Stufe 1 (Protokoll neu erkennen) seit dem Boot, `total_increasing` |
+| `recovery_errors_stage2` | `sensor` | Anlaeufe der Stufe 2 (Geraet schliessen und neu oeffnen), `total_increasing` |
+| `recovery_errors_stage3` | `sensor` | Anlaeufe der Stufe 3 (Root-Port-Zyklus), `total_increasing` — zaehlt auch einen *erfolgreichen* Zyklus mit, nicht nur einen Fehlschlag |
+| `recovery_errors_stage4` | `sensor` | Anlaeufe der Stufe 4 (Neustart), `total_increasing` |
+| `reboot_window_remaining` | `sensor` | Sekunden bis zum Ablauf des 24-h-Neustart-Fensters. Faellt bei jedem Poll, springt beim Fensterablauf zurueck auf 86400 s — deshalb `measurement`, nicht `total_increasing` |
 | `seconds_since_last_read` | `sensor` | Alter des letzten erfolgreichen Lesezyklus. Die Zeitachse, auf der sich alles andere auf ein Ereignis beziehen laesst |
 | `usb_devices` | `sensor` | Fuehrt der Host-Stack das Geraet noch? (Messung M8). Erhoben wird der Wert im `usb_client_task`, der Loop-Task liest nur einen zwischengespeicherten Stand — `usb_host_lib_info()` nimmt `mux_lock` mit `portMAX_DELAY`, und diese Sperre wird andernorts ueber einen unbegrenzten Wartepunkt gehalten. Unbekannt (`NAN`) heisst deshalb auch: der `usb_client_task` frischt nicht mehr auf |
 | `free_heap_internal` | `sensor` | Stufen von rund 300 B je versuchtem Report belegen haengende Transfers (Messung M6) |
+| `battery_charge_low_setting` | `sensor` | Gegenprobe zu `battery_charge_low`: derselbe Schwellenwert, gelesen aus Report 0x22 statt 0x08 |
+| `battery_charge_low_delta` | `sensor` | Differenz `battery_charge_low_setting` minus `battery_charge_low` in Prozentpunkten — kein `device_class`, eine Differenz ist kein Ladezustand |
+
+Bleibt der Lesezyklus aus, veralten die Nutzdaten-Entities: `sensor`-Werte gehen auf
+`NAN`, `text_sensor`-Werte auf die Marke `veraltet`, `binary_sensor` bleibt an seinem
+letzten Wert stehen (die Klasse kennt keinen unbekannten Zustand). Die Diagnose-Entities
+aus dieser Tabelle sind davon ausgenommen und werden unbedingt weiter veroeffentlicht —
+sie sollen gerade im Ausfall sichtbar bleiben.
 
 ### Platform Types
 
-**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors + `seconds_since_last_read`, `usb_devices`, `free_heap_internal`, `usb_recovery_cycles`, `usb_recovery_reboots` (Diagnose)
+**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors + `seconds_since_last_read`, `usb_devices`, `free_heap_internal`, `usb_recovery_cycles`, `usb_recovery_reboots`, `recovery_errors_stage1`, `recovery_errors_stage2`, `recovery_errors_stage3`, `recovery_errors_stage4`, `reboot_window_remaining`, `battery_charge_low_setting`, `battery_charge_low_delta` (Diagnose)
 
 **Binary Sensor Platform**: `online`, `on_battery`, `low_battery`, `charging`, `fault`, `overload` + `usb_recovery_given_up` (Diagnose)
 
-**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version` + `usb_state`, `last_recovery` (Diagnose)
+**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version` + `usb_state`, `last_recovery`, `last_recovery_reason` (Diagnose)
 
 **Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`)
 
