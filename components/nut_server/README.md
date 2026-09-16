@@ -74,16 +74,20 @@ wifi:
 | `VERSION` | Get NUT protocol version | No |
 | `NETVER` | Get network protocol version | No |
 | `UPSDVER` | Get server version | No |
-| `LIST UPS` | List available UPS devices | Yes* |
-| `LIST VAR <ups>` | List all variables for UPS | Yes* |
-| `GET VAR <ups> <var>` | Get specific variable value | Yes* |
-| `LIST CMD <ups>` | List available commands | Yes* |
-| `LIST CLIENTS` | List connected clients | Yes* |
-| `LIST RW <ups>` | List read-write variables | Yes* |
-| `LIST ENUM <ups> <var>` | List enum values for variable | Yes* |
-| `LIST RANGE <ups> <var>` | List range for variable | Yes* |
+| `LIST UPS` | List available UPS devices | No |
+| `LIST VAR <ups>` | List all variables for UPS | No |
+| `GET VAR <ups> <var>` | Get specific variable value | No |
+| `LIST CMD <ups>` | List available commands | No |
+| `LIST CLIENTS` | List connected clients | No |
+| `LIST RW <ups>` | List read-write variables | No |
+| `LIST ENUM <ups> <var>` | List enum values for variable | No |
+| `LIST RANGE <ups> <var>` | List range for variable | No |
+| `<ups-name>` (legacy) | Same output as `LIST VAR`, old-style `upsc -l` support | No |
 
-*Authentication required only if password is configured
+This matches `upsd`: `LIST`, `GET` and the legacy path never require a login there
+either — `upsd.users` only governs write commands and the `upsmon` role, and `upsc`
+runs entirely without credentials. An unrecognised command gets `ERR UNKNOWN-COMMAND`
+regardless of authentication state.
 
 ### Control Commands
 
@@ -91,7 +95,23 @@ wifi:
 |---------|-------------|------------------------|
 | `LOGIN <user> <pass>` | Authenticate client | No |
 | `LOGOUT` | End authenticated session | No |
+| `SET VAR <ups> <var> <value>` | Parsed but not implemented — always answers `ERR CMD-NOT-SUPPORTED` once authenticated | Yes* |
 | `INSTCMD <ups> <cmd>` | Execute instant command | Yes* |
+| `FSD <ups>` | Acknowledged only (`OK FSD-SET`) — does not actually trigger a shutdown | Yes* |
+
+*Only enforced when a password is configured (empty password = no authentication).
+
+### Data Freshness
+
+`GET VAR` and `LIST VAR` answer `ERR DATA-STALE` instead of quietly serving an old value
+once the `ups_hid` connection is gone or the last successful read is older than the
+freshness threshold (`ups_data_fresh()`): `max(3 × update_interval, 30 s)`. This lets
+`upsmon` tell "variable does not exist" apart from "the data behind it is stale".
+
+**Security note:** by default every command in the Query table above answers without a
+login — anyone who can reach port 3493 can read every exposed variable. The password
+only protects `SET`, `INSTCMD` and `FSD`; it is not an access barrier for reading UPS
+status. Expose this port only to a network you trust.
 
 ### Supported Instant Commands
 
@@ -327,7 +347,7 @@ To support additional instant commands:
 
 Planned improvements for future versions:
 
-- [ ] Support for SET VAR (configure UPS settings)
+- [ ] Wire `SET VAR` to actually change UPS settings (command is parsed and gated behind authentication, but `handle_set_var()` always answers `CMD-NOT-SUPPORTED`)
 - [ ] Event notifications (NOTIFY)
 - [ ] Multiple UPS support (when multiple `ups_hid` components exist)
 - [ ] Configurable client timeout
