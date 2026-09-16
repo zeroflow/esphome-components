@@ -281,7 +281,15 @@ namespace esphome
       // oben (P-04): ein automatisches Abschalten des USV-Ausgangs darf
       // nicht stillschweigend zur Voreinstellung werden.
       void set_shutdown_return_auto_trigger(bool aktiv) { shutdown_return_auto_trigger_ = aktiv; }
-      void set_usb_vendor_id(uint16_t vendor_id) { 
+
+      // D-07 (bewusste Abweichung vom Wortlaut R4): liegt die Bedingung
+      // (auf Batterie UND LB) beim Boot bei frischen Daten an und ist 0x09 =
+      // -1, loest die Automatik mit Ausloeser "boot" aus. Abschaltbar --
+      // dann tut die erste gueltige Beobachtung mit erfuellter Bedingung
+      // nichts, bis sie einmal frisch falsch war (siehe
+      // ShutdownReturnFlanke::bewerte() Regel 4/6 in shutdown_return.h).
+      void set_shutdown_return_trigger_on_boot(bool v) { shutdown_return_flanke_.set_trigger_on_boot(v); }
+      void set_usb_vendor_id(uint16_t vendor_id) {
         usb_vendor_id_ = vendor_id; 
       }
       void set_usb_product_id(uint16_t product_id) { 
@@ -652,6 +660,13 @@ namespace esphome
       // ihn bewusst setzt (P-04).
       ShutdownReturnFlanke shutdown_return_flanke_;
       bool shutdown_return_auto_trigger_{false};
+
+      // Stand des letzten shutdown_return()-Aufrufs (R7/R8, D-04), im
+      // Loop-Task geschrieben -- von 06-04 als Diagnose-Entities
+      // veroeffentlicht. NAN: RunTimeToEmpty war beim letzten Aufruf
+      // unbekannt.
+      float shutdown_return_runtime_s_{NAN};
+      bool shutdown_return_r8_warnung_{false};
 
       // Liest is_on_battery()/is_low_battery()/ups_data_fresh() und den
       // 0x09-Readback, uebergibt sie an shutdown_return_flanke_.bewerte() und

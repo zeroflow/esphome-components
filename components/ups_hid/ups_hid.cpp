@@ -1783,6 +1783,8 @@ void UpsHidComponent::dump_config() {
   // auch verwendet.
   ESP_LOGCONFIG(TAG, "  shutdown_return automatische Ausloesung: %s",
                 shutdown_return_auto_trigger_ ? status::YES : status::NO);
+  ESP_LOGCONFIG(TAG, "  shutdown_return trigger_on_boot: %s",
+                shutdown_return_flanke_.trigger_on_boot() ? status::YES : status::NO);
   ESP_LOGCONFIG(TAG, "  shutdown_return E-01-Variante: %s", shutdown_return_vorgaben::VARIANTE);
   ESP_LOGCONFIG(TAG, "  shutdown_return Sollwerte: Shutdown Delay=%d s, Start Delay=%d s",
                 static_cast<int>(get_shutdown_delay_setpoint()), static_cast<int>(get_start_delay_setpoint()));
@@ -2951,10 +2953,31 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
     ESP_LOGW(TAG, "shutdown_return (%s): %s", marke, werte.warnung);
   }
 
-  ESP_LOGW(TAG,
-           "shutdown_return (%s): schreibe DelayBeforeStartup 0x0A=%d s, danach DelayBeforeShutdown "
-           "0x09=%d s (E-01 %s)",
-           marke, werte.wert_0x0a, werte.wert_0x09, shutdown_return_vorgaben::VARIANTE);
+  // R7/R8/D-04: Stand vor dem ersten Schreibzugriff festhalten -- Pitfall 1
+  // (06-RESEARCH.md): get_runtime_minutes() liefert Minuten, werte.wert_0x09
+  // Sekunden, shutdown_return_r8_warnung() rechnet das um.
+  const float runtime_min = get_runtime_minutes();
+  shutdown_return_runtime_s_ = std::isnan(runtime_min) ? NAN : runtime_min * 60.0f;
+  shutdown_return_r8_warnung_ = shutdown_return_r8_warnung(werte.wert_0x09, runtime_min);
+
+  if (std::isnan(shutdown_return_runtime_s_)) {
+    ESP_LOGW(TAG,
+             "shutdown_return (%s): schreibe DelayBeforeStartup 0x0A=%d s, danach DelayBeforeShutdown "
+             "0x09=%d s (E-01 %s), RunTimeToEmpty=unbekannt",
+             marke, werte.wert_0x0a, werte.wert_0x09, shutdown_return_vorgaben::VARIANTE);
+  } else {
+    ESP_LOGW(TAG,
+             "shutdown_return (%s): schreibe DelayBeforeStartup 0x0A=%d s, danach DelayBeforeShutdown "
+             "0x09=%d s (E-01 %s), RunTimeToEmpty=%.0f s",
+             marke, werte.wert_0x0a, werte.wert_0x09, shutdown_return_vorgaben::VARIANTE,
+             shutdown_return_runtime_s_);
+  }
+  if (shutdown_return_r8_warnung_) {
+    ESP_LOGW(TAG,
+             "shutdown_return (%s): R8-Warnung: Shutdown Delay %d s >= RunTimeToEmpty %.0f s -- die Batterie "
+             "reicht womoeglich nicht bis zur Abschaltung; der Countdown wird trotzdem gesetzt (D-04)",
+             marke, werte.wert_0x09, shutdown_return_runtime_s_);
+  }
 
   bool erfolg = true;
   if (!active_protocol_->set_start_delay(werte.wert_0x0a)) {
@@ -3114,8 +3137,21 @@ void UpsHidComponent::evaluate_shutdown_return_trigger_() {
 
   const char *marke = shutdown_return_ausloeser_marke(ausloeser);
   const float runtime_s = get_runtime_minutes() * 60.0f;
-  ESP_LOGW(TAG, "shutdown_return automatisch ausgeloest (%s): auf Batterie, LB, 0x09=-1, RunTimeToEmpty=%.0f s",
-           marke, runtime_s);
+  if (ausloeser == ShutdownReturnAusloeser::BOOT) {
+    ESP_LOGW(TAG,
+             "shutdown_return automatisch ausgeloest (%s): beim Start ausgeloest, Bedingung lag bereits an "
+             "(D-07), RunTimeToEmpty=%.0f s",
+             marke, runtime_s);
+  } else if (shutdown_return_flanke_.versuche() > 1) {
+    ESP_LOGW(TAG,
+             "shutdown_return automatisch ausgeloest (%s): Wiederholung %u/%u nach fehlgeschlagenem "
+             "Schreibzugriff (P-06), RunTimeToEmpty=%.0f s",
+             marke, static_cast<unsigned>(shutdown_return_flanke_.versuche()),
+             static_cast<unsigned>(shutdown_return_vorgaben::MAX_VERSUCHE), runtime_s);
+  } else {
+    ESP_LOGW(TAG, "shutdown_return automatisch ausgeloest (%s): auf Batterie, LB, 0x09=-1, RunTimeToEmpty=%.0f s",
+             marke, runtime_s);
+  }
 
   // P-05: das 2,5-s-Budget dieses Lesezyklus (LOOP_BUDGET_MS) ist an dieser
   // Stelle weitgehend verbraucht. defer() schiebt den eigentlichen
@@ -3132,6 +3168,22 @@ void UpsHidComponent::evaluate_shutdown_return_trigger_() {
     this->shutdown_return_flanke_.melde_ergebnis(ok);
   });
 }
+
+// D-09 (06-03, Aufgabe 2 -- geprueft, nicht geaendert): Zusammenspiel der
+// shutdown_return-Automatik mit der LB-Sperre der Erholungsstufe 4
+// (maybe_start_reboot(), siehe deren Kommentarblock "Sperre 1").
+// (1) Die Automatik braucht frische Daten (ups_data_fresh()); dieselbe
+//     Sperre haelt maybe_start_reboot() bei frischem LB von jedem
+//     automatischen Neustart ab -- beide greifen also nie gegeneinander.
+// (2) Veralten die Daten waehrend eines laufenden Countdowns und startet
+//     Stufe 4 (safe_reboot()) neu, verhindert der Readback 0x09 != -1 nach
+//     dem Boot jeden erneuten Schreibzugriff der Automatik (D-05, T4) --
+//     ShutdownReturnFlanke::bewerte() sieht als erste Beobachtung nach dem
+//     Neustart einen laufenden Countdown und wird nicht scharf (Regel 4).
+// (3) Der Stromverlust am Ende des Countdowns (USV schaltet den Ausgang ab)
+//     ist kein Stufe-4-Neustart und belastet das RebootBudget im NVS nicht
+//     -- maybe_start_reboot() sieht davon nichts, weil das ESP dabei nicht
+//     neu bootet, sondern mit dem USV-Ausgang mit stirbt.
 
 // Additional protocol access method
 std::string UpsHidComponent::get_protocol_name() const {

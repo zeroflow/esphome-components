@@ -56,6 +56,10 @@ static constexpr int32_t SHUTDOWN_DELAY_SEC = 60;  // R8
 static constexpr int32_t START_DELAY_SEC = 30;     // D-01, Variante "pause"
 static constexpr int32_t MAX_DELAY_SEC = 600;       // Bereich von set_shutdown_delay()/set_start_delay()
 static constexpr int32_t KEIN_COUNTDOWN = -1;
+// P-06: hoechstens drei Schreibversuche je Ereignis, bevor die Automatik
+// aufgibt (T-06-36). Ein SET_REPORT-Fehler setzt keinen Countdown -- R3
+// meint den gesetzten Countdown, nicht den blossen Versuch.
+static constexpr uint8_t MAX_VERSUCHE = 3;
 }  // namespace shutdown_return_vorgaben
 
 // Ergebnis der shutdown_return-Berechnung: die beiden zu schreibenden
@@ -122,6 +126,7 @@ class ShutdownReturnFlanke {
  public:
   // D-07: abschaltbar per YAML (trigger_on_boot). Default true.
   void set_trigger_on_boot(bool aktiv) { trigger_on_boot_ = aktiv; }
+  bool trigger_on_boot() const { return trigger_on_boot_; }
 
   // Wertet genau eine frische oder veraltete Beobachtung aus und liefert
   // hoechstens einen Ausloeser. Reihenfolge der Regeln ist verbindlich
@@ -212,14 +217,26 @@ class ShutdownReturnFlanke {
   }
 
   // Rueckmeldung des Aufrufers nach dem Schreibzugriff aus Regel 4/10.
-  // geschrieben == false bedeutet hier (Aufgabe 1) ebenfalls "nicht mehr
-  // scharf" -- kein stiller Dauerversuch. Die Wiederholung mit begrenzten
-  // Versuchen (P-06) kommt erst in Aufgabe 2 hinzu.
+  // geschrieben == true: das Ereignis ist erledigt, nicht mehr scharf, bis
+  // Regel 6 neu scharf schaltet. geschrieben == false (P-06): ein
+  // SET_REPORT-Fehler setzt keinen Countdown -- solange versuche_ unter
+  // MAX_VERSUCHE bleibt, merkt wiederholung_offen_ vor, dass die naechste
+  // frische Beobachtung erneut versuchen darf (Regel 10); danach ist das
+  // Ereignis aufgegeben (kein stiller Dauerversuch, T-06-36) und wird erst
+  // durch Regel 6 (Bedingung frisch falsch und kein Countdown) neu scharf.
   void melde_ergebnis(bool geschrieben) {
-    (void) geschrieben;
     ausstehend_ = false;
-    scharf_ = false;
-    wiederholung_offen_ = false;
+    if (geschrieben) {
+      scharf_ = false;
+      wiederholung_offen_ = false;
+      return;
+    }
+    if (versuche_ < shutdown_return_vorgaben::MAX_VERSUCHE) {
+      wiederholung_offen_ = true;
+    } else {
+      scharf_ = false;
+      wiederholung_offen_ = false;
+    }
   }
 
   bool scharf() const { return scharf_; }
@@ -237,6 +254,19 @@ class ShutdownReturnFlanke {
   bool trigger_on_boot_{true};
   ShutdownReturnAusloeser letzter_ausloeser_{ShutdownReturnAusloeser::KEINER};
 };
+
+// R8/D-04: Ist der geschriebene Shutdown-Wert (0x09, Sekunden) groesser oder
+// gleich RunTimeToEmpty (Minuten -- Pitfall 1 aus 06-RESEARCH.md: die Einheiten
+// unterscheiden sich, ein direkter Vergleich waere falsch), reicht die
+// Batterie womoeglich nicht bis zur Abschaltung. Nur eine Warnung: der
+// Countdown wird trotzdem gesetzt. NAN (RunTimeToEmpty unbekannt) warnt nie
+// -- ohne Referenzwert ist keine Aussage moeglich.
+inline bool shutdown_return_r8_warnung(int32_t wert_0x09, float runtime_minutes) {
+  if (std::isnan(runtime_minutes)) {
+    return false;
+  }
+  return static_cast<float>(wert_0x09) >= runtime_minutes * 60.0f;
+}
 
 }  // namespace ups_hid
 }  // namespace esphome

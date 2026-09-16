@@ -21,6 +21,7 @@ CONF_UPS_HID_ID = "ups_hid_id"
 CONF_STAGE4_AUTO_REBOOT = "stage4_auto_reboot"
 CONF_SHUTDOWN_RETURN = "shutdown_return"
 CONF_AUTO_TRIGGER = "auto_trigger"
+CONF_TRIGGER_ON_BOOT = "trigger_on_boot"
 
 # Known UPS vendor IDs for validation
 KNOWN_VENDOR_IDS = {
@@ -194,6 +195,14 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_SHUTDOWN_RETURN, default={}): cv.Schema(
                 {
                     cv.Optional(CONF_AUTO_TRIGGER, default=False): cv.boolean,
+                    # D-07: bewusste Abweichung vom Wortlaut R4 -- der Zweck von
+                    # R4 (ein ESP-Reboot im Countdown bricht weder ab noch
+                    # startet neu) ist bereits durch D-05 (Readback statt
+                    # NVS-Merker) vollstaendig erfuellt. Default an: sonst
+                    # verhindert ein PoE-Glitch kurz vor dem Trigger den
+                    # Power-Cycle ganz, ohne dass eine Schleife droht (kommt
+                    # das Netz zurueck, ist die Bedingung sofort falsch).
+                    cv.Optional(CONF_TRIGGER_ON_BOOT, default=True): cv.boolean,
                 }
             ),
             # Manual USB IDs are now primarily for troubleshooting when auto-detection fails
@@ -222,6 +231,7 @@ async def to_code(config):
     cg.add(var.set_simulation_mode(config[CONF_SIMULATION_MODE]))
     cg.add(var.set_stage4_auto_reboot(config[CONF_STAGE4_AUTO_REBOOT]))
     cg.add(var.set_shutdown_return_auto_trigger(config[CONF_SHUTDOWN_RETURN][CONF_AUTO_TRIGGER]))
+    cg.add(var.set_shutdown_return_trigger_on_boot(config[CONF_SHUTDOWN_RETURN][CONF_TRIGGER_ON_BOOT]))
 
     # USB IDs are now optional - only set if provided for troubleshooting
     if CONF_USB_VENDOR_ID in config:
