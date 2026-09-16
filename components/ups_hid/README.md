@@ -7,7 +7,7 @@ A ESPHome component for monitoring UPS devices via USB connection on ESP32-S3. D
 - 🔋 **Real-time UPS monitoring**: Battery level, voltages, load, runtime, status
 - 🧪 **UPS self-test control**: Battery tests (quick/deep), panel tests, with real-time result monitoring
 - 🔊 **Beeper control**: Enable/disable/mute/test UPS audible alarms via HID write operations
-- ⏱️ **Delay configuration**: Configure UPS shutdown, start, and reboot delays via USB HID
+- ⏱️ **Delay configuration**: ESP-local setpoints for shutdown/start/reboot delay (see `shutdown_return:` below for the Eaton power-cycle path that actually writes them to the UPS)
 - 🌈 **Visual status indicator**: RGB LED with customizable status colors
 - 🏠 **Home Assistant integration**: Automatic entity discovery via ESPHome API
 - 🔌 **Multi-protocol support**: APC HID, CyberPower HID, Generic HID
@@ -94,7 +94,7 @@ UPS USB Port (Type-B)  ←→  USB Cable  ←→  ESP32-S3 USB OTG Port
 | **Extended Features** | 17+ sensors | Advanced metrics (timers, thresholds, device info) |
 | **Status Indicators** | 6 binary sensors | Online, battery, fault, charging states |
 | **Device Controls** | 10 buttons | Beeper control, battery/panel testing |
-| **Configuration** | 3 number entities | UPS delay settings (shutdown/start/reboot) |
+| **Configuration** | 3 number entities | ESP-local delay setpoints (shutdown/start/reboot, see `shutdown_return:` below) |
 
 ### Component Configuration
 
@@ -189,6 +189,61 @@ wird nach dem Boot wieder veroeffentlicht) und in die Entities, deren Historie i
 Assistant ihn behaelt. Der Ausfall vom 2026-08-23 war nur aus einem Boot-Log zu
 rekonstruieren, das nach dem Neustart weg war — genau das soll nicht wieder passieren.
 
+#### `shutdown_return:` — gesteuerter Power-Cycle bei Low Battery (nur Eaton, Phase 6)
+
+```yaml
+ups_hid:
+  id: ups_monitor
+  shutdown_return:
+    auto_trigger: false    # Automatik ein/aus, Vorgabe (CONF_AUTO_TRIGGER default=False, D-06/D-08)
+    trigger_on_boot: true  # Liegt die Bedingung schon beim Boot an, dennoch ausloesen (Vorgabe an, D-07)
+```
+
+Nur Protokolle mit echtem Countdown-Readback ohne Vorgabe-Ersatz unterstuetzen
+`shutdown_return`/`cancel`, die Automatik und die neuen Diagnose-Entities darunter
+(`supports_shutdown_return()`, P-03) — heute ausschliesslich **Eaton**. Bei APC/CyberPower/
+Generic bleiben Button, Automatik und diese Entities wirkungslos bzw. unveroeffentlicht.
+
+**Button-Plattform** (`power_action`, neu neben `beeper_action`/`test_action`):
+
+```yaml
+button:
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    power_action: shutdown_return   # schreibt DelayBeforeStartup (0x0A), danach DelayBeforeShutdown (0x09)
+    name: "Shutdown Return"
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    power_action: cancel            # schreibt -1 auf 0x09 und 0x0A (Abbruch)
+    name: "Shutdown Return Cancel"
+```
+
+`shutdown_return` schreibt in fester Reihenfolge zuerst DelayBeforeStartup (0x0A), dann
+DelayBeforeShutdown (0x09) — erst mit dem zweiten Schreibzugriff beginnt der Countdown in der
+USV. `cancel` schreibt -1 (kein Countdown) auf beide Reports, 0x09 zuerst.
+
+**Number-Plattform, Semantik seit dieser Aenderung (D-01/D-02):** die Typen `shutdown`, `start`
+und `reboot` sind **ESP-lokale Sollwerte** (`restore_value: true`, eigener `initial_value`),
+geklemmt auf `0..600` Sekunden. Sie schreiben **nicht mehr direkt in die USV** — nur der
+`shutdown_return`-Button (bzw. die Automatik) liest sie im Moment des Auslösens und schreibt sie
+dann. Vorher war jede Aenderung ein scharfer, unmittelbarer Schreibzugriff auf die USV.
+
+**Sensor-Plattform, Semantik der Delay-Werte:** `ups_delay_shutdown`/`ups_delay_start` zeigen den
+**Rohwert-Readback** aus der USV (Sekunden bis zum Ablauf, `-1` = kein Countdown), keine
+Vorgabe-Ersetzung mehr. Neu: `shutdown_return_runtime` (RunTimeToEmpty im Moment des letzten
+`shutdown_return`-Aufrufs, R7/R8).
+
+**Binary-Sensor-Plattform, neu:** `shutdown_return_warning` (R8 — Shutdown Delay war beim letzten
+Aufruf `>=` RunTimeToEmpty, Countdown wurde trotzdem gesetzt) und `output_on` (D-14 — der
+tatsaechliche Ausgangszustand aus Output Voltage, weil `online` nichts ueber den Ausgang selbst
+sagt).
+
+**Text-Sensor-Plattform, neu:** `shutdown_return_source` (Ausloeser des letzten Schreibzugriffs:
+`auto`/`boot`/`manuell`/`abbruch`, `keiner` seit dem Start) und `shutdown_return_result`
+(Ergebnis mit gesendeten Werten und Readback, auch bei Ablehnung mit Grund).
+
+Details und Betriebsdokumentation: `docs/shutdown-return.md` im Eltern-Repo.
+
 #### Beobachtbarkeit der Erholung
 
 | Entity | Typ | Was sie sagt |
@@ -218,15 +273,15 @@ sie sollen gerade im Ausfall sichtbar bleiben.
 
 ### Platform Types
 
-**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors + `seconds_since_last_read`, `usb_devices`, `free_heap_internal`, `usb_recovery_cycles`, `usb_recovery_reboots`, `recovery_errors_stage1`, `recovery_errors_stage2`, `recovery_errors_stage3`, `recovery_errors_stage4`, `reboot_window_remaining`, `battery_charge_low_setting`, `battery_charge_low_delta` (Diagnose)
+**Sensor Platform**: `battery_level`, `input_voltage`, `output_voltage`, `load_percent`, `runtime`, `frequency` + extended sensors + `seconds_since_last_read`, `usb_devices`, `free_heap_internal`, `usb_recovery_cycles`, `usb_recovery_reboots`, `recovery_errors_stage1`, `recovery_errors_stage2`, `recovery_errors_stage3`, `recovery_errors_stage4`, `reboot_window_remaining`, `battery_charge_low_setting`, `battery_charge_low_delta`, `shutdown_return_runtime` (Diagnose)
 
-**Binary Sensor Platform**: `online`, `on_battery`, `low_battery`, `charging`, `fault`, `overload` + `usb_recovery_given_up` (Diagnose)
+**Binary Sensor Platform**: `online`, `on_battery`, `low_battery`, `charging`, `fault`, `overload`, `output_on` + `usb_recovery_given_up`, `shutdown_return_warning` (Diagnose)
 
-**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version` + `usb_state`, `last_recovery`, `last_recovery_reason` (Diagnose)
+**Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version` + `usb_state`, `last_recovery`, `last_recovery_reason`, `shutdown_return_source`, `shutdown_return_result` (Diagnose)
 
-**Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`)
+**Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`) + power-cycle control (`power_action: shutdown_return | cancel`, Eaton only, see `shutdown_return:` below)
 
-**Number Platform**: Delay configuration (`shutdown`, `start`, `reboot`)
+**Number Platform**: ESP-local delay setpoints (`shutdown`, `start`, `reboot`) — do not write to the UPS directly, see `shutdown_return:` below
 
 > **📦 Complete configuration examples with all platforms are available in [`configs/README.md`](../../configs/README.md)**
 
