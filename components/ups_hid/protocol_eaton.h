@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hid_antwort.h"
 #include "ups_hid.h"
 
 namespace esphome {
@@ -198,6 +199,15 @@ class EatonProtocol : public UpsProtocolBase {
 
   // HID communication methods
   bool read_hid_report(uint8_t report_id, HidReport &report);
+
+  // Strukturelle Pruefung jeder GET_REPORT-Antwort, bevor ein Parser sie sieht:
+  // Byte 0 == Report-ID und Laenge == gelernte Laenge (hid_antwort.h). Lebt so lange
+  // wie dieses Protokollobjekt -- ein Wiederanlauf (Erholungsstufe 1) oder ein
+  // Geraetewechsel legt ein neues an und lernt damit von vorn.
+  HidAntwortPruefung antwort_pruefung_;
+  // Fuehrt die Pruefung aus und loggt einen verworfenen Rahmen mit Hexdump. true: der
+  // Rahmen darf an den Parser.
+  bool antwort_annehmen_(uint8_t report_type, uint8_t report_id, const uint8_t *daten, size_t laenge);
 
   // Parser methods for different reports
   // Rueckgabe: true, wenn der Report ausgewertet werden konnte. read_data() macht

@@ -60,6 +60,20 @@ static constexpr int32_t KEIN_COUNTDOWN = -1;
 // aufgibt (T-06-36). Ein SET_REPORT-Fehler setzt keinen Countdown -- R3
 // meint den gesetzten Countdown, nicht den blossen Versuch.
 static constexpr uint8_t MAX_VERSUCHE = 3;
+// Entprellung (Fehlausloesung 2026-10-21, .planning/debug/shutdown-return-fehlausloesung.md):
+// so viele aufeinanderfolgende gueltige Beobachtungen mit wahrer Bedingung braucht ein
+// Ausloeser -- zwei unabhaengige Lesezyklen statt eines einzelnen Rahmens. Kostet eine
+// echte Ausloesung ein Poll-Intervall (~10 s); an LB bleiben Minuten Restlaufzeit, und
+// der Shutdown Delay selbst ist 60 s.
+static constexpr uint8_t BESTAETIGUNGEN = 2;
+// Plausibilitaet (shutdown_return_widerspruch()): um so viele Prozentpunkte darf die
+// Ladung ueber der Abschaltgrenze liegen, bevor ein gesetztes
+// BelowRemainingCapacityLimit als Widerspruch gilt. Deckt den zeitlichen Versatz der
+// Reports 0x01/0x06 innerhalb eines Zyklus ab; am Geraet kam LB bei 85 % gegen 85 %.
+static constexpr float LB_SPIELRAUM_PROZENT = 5.0f;
+// Plausibilitaet: unterhalb dieser gemessenen Last gilt ein gesetztes Overload-Bit als
+// Widerspruch. Ueberlast heisst Last ueber Nennleistung; 50 % ist bewusst grosszuegig.
+static constexpr float OVERLOAD_MIN_LAST_PROZENT = 50.0f;
 }  // namespace shutdown_return_vorgaben
 
 // Ergebnis der shutdown_return-Berechnung: die beiden zu schreibenden
@@ -105,13 +119,61 @@ inline ShutdownReturnWerte shutdown_return_berechne(int32_t shutdown_delay_s, in
 // Gueltigkeitsmarke des 0x09-Readbacks (delay_shutdown_valid) -- ohne beide
 // ist die Beobachtung fuer die Flanke wertlos (P-02). countdown_shutdown_s
 // ist der Rohwert-Readback von 0x09 (KEIN_COUNTDOWN = -1, kein Countdown).
+//
+// plausibel kommt aus shutdown_return_widerspruch() (nullptr == plausibel). Es ist ein
+// Veto nur gegen eine WAHRE Bedingung: eine unplausible wahre Beobachtung zaehlt wie
+// eine veraltete -- weder wahr noch falsch. Eine falsche Bedingung braucht keine
+// Plausibilitaet, sie darf immer scharf schalten.
 struct ShutdownReturnBeobachtung {
   bool frisch{false};
   bool countdown_bekannt{false};
   bool auf_batterie{false};
   bool low_battery{false};
   int32_t countdown_shutdown_s{shutdown_return_vorgaben::KEIN_COUNTDOWN};
+  bool plausibel{true};
 };
+
+// Zeugen fuer shutdown_return_widerspruch(): die Rohbits des Statusreports und die
+// Messwerte der uebrigen Reports desselben Lesezyklus. NAN heisst "in diesem Zyklus
+// nicht gelesen" -- dann entfaellt die Pruefung, die ihn braucht.
+struct ShutdownReturnZeugen {
+  bool status_bits_gelesen{false};
+  bool ac_present{false};
+  bool charging{false};
+  bool below_remaining_capacity_limit{false};
+  bool overload{false};
+  float ladung_prozent{NAN};       // RemainingCapacity (Eaton 0x06)
+  float ladegrenze_prozent{NAN};   // RemainingCapacityLimit (Eaton 0x08)
+  float last_prozent{NAN};         // PercentLoad (Eaton 0x07)
+};
+
+// Sucht Widersprueche, die ein echter Rahmen nicht enthalten kann. nullptr = keiner
+// gefunden; sonst eine kurze Begruendung fuer Log und Diagnose. Nur Widersprueche, die
+// physikalisch oder per HID-PDC-Definition ausgeschlossen sind -- bewusst KEINE Schwelle
+// auf RunTimeToEmpty (echte Ausloesungen am Geraet kamen bei 2550 s und 2700 s) und KEINE
+// Pruefung von ShutdownImminent (darf die USV unabhaengig von der Ladung setzen).
+//
+// Der Rahmen vom 2026-10-21 (raw 0xE6, Ladung 100 %, Grenze 20 %, Last 8 %) verletzt
+// alle drei Pruefungen.
+inline const char *shutdown_return_widerspruch(const ShutdownReturnZeugen &z) {
+  if (!z.status_bits_gelesen) {
+    return nullptr;
+  }
+  // Das Ladegeraet laeuft am Netz. Am Geraet belegt: im Batteriebetrieb meldet es "OB"
+  // ohne "CHRG" (docs/shutdown-return-geraetetests.md, T3).
+  if (z.charging && !z.ac_present) {
+    return "Charging-Bit ohne ACPresent";
+  }
+  // HID PDC: BelowRemainingCapacityLimit heisst RemainingCapacity < RemainingCapacityLimit.
+  if (z.below_remaining_capacity_limit && !std::isnan(z.ladung_prozent) && !std::isnan(z.ladegrenze_prozent) &&
+      z.ladung_prozent > z.ladegrenze_prozent + shutdown_return_vorgaben::LB_SPIELRAUM_PROZENT) {
+    return "BelowRemainingCapacityLimit bei Ladung ueber der Grenze";
+  }
+  if (z.overload && !std::isnan(z.last_prozent) && z.last_prozent < shutdown_return_vorgaben::OVERLOAD_MIN_LAST_PROZENT) {
+    return "Overload-Bit bei niedriger Last";
+  }
+  return nullptr;
+}
 
 // Reine Zustandsmaschine fuer die shutdown_return-Automatik (R2-R4). Kennt
 // weder ESPHome noch die USV -- bewerte() bekommt jede Beobachtung von
@@ -148,13 +210,45 @@ class ShutdownReturnFlanke {
     const bool bedingung = b.auf_batterie && b.low_battery;
     const bool laeuft = b.countdown_shutdown_s != shutdown_return_vorgaben::KEIN_COUNTDOWN;
 
+    // 3: Plausibilitaet -- Veto nur gegen eine wahre Bedingung. Eine unplausible
+    // wahre Beobachtung zaehlt wie eine veraltete (Regel 2): weder wahr noch
+    // falsch, auch die Entprellung bleibt stehen. Ein Fehlveto kann damit
+    // hoechstens verzoegern, nie scharf oder unscharf schalten.
+    if (bedingung && !b.plausibel) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 3a: Entprellung. Jede gueltige wahre Beobachtung zaehlt hoch, jede gueltige
+    // falsche setzt zurueck; Regel 2/3 lassen den Zaehler stehen. bestaetigt erst
+    // ab BESTAETIGUNGEN in Folge -- ein einzelner Rahmen loest nie aus.
+    if (bedingung) {
+      if (wahr_in_folge_ < UINT8_MAX) {
+        wahr_in_folge_++;
+      }
+    } else {
+      wahr_in_folge_ = 0;
+    }
+    const bool bestaetigt = bedingung && wahr_in_folge_ >= shutdown_return_vorgaben::BESTAETIGUNGEN;
+
     // 4: erste gueltige Beobachtung seit dem Start (bzw. seit der letzten
-    // Neuinitialisierung) -- der Boot-Fall (D-07).
+    // Neuinitialisierung) -- der Boot-Fall (D-07). Eine wahre, aber noch nicht
+    // bestaetigte Bedingung laesst den Stand UNBEKANNT: erst die Bestaetigung
+    // (oder eine falsche Beobachtung) legt ihn fest.
+    //
+    // Ein laufender Countdown braucht keine Bestaetigung: geschrieben wird dann
+    // ohnehin nichts (D-05), und der Stand muss sofort WAHR werden -- sonst loeste
+    // nach einem manuellen Abbruch (0x09 wieder -1) die naechste wahre
+    // Beobachtung doch noch aus, entgegen der Betriebsregel "Abbruch heisst
+    // Abbruch" (docs/shutdown-return-geraetetests.md, T3).
     if (stand_ == Stand::UNBEKANNT) {
-      stand_ = bedingung ? Stand::WAHR : Stand::FALSCH;
       if (!bedingung) {
+        stand_ = Stand::FALSCH;
         return ShutdownReturnAusloeser::KEINER;
       }
+      if (!bestaetigt && !laeuft) {
+        return ShutdownReturnAusloeser::KEINER;
+      }
+      stand_ = Stand::WAHR;
       if (laeuft || !trigger_on_boot_) {
         // Ein Countdown laeuft bereits (D-05), oder der Boot-Ausloeser ist
         // abgeschaltet (R4-Abweichung, D-07): nicht scharf, bis die
@@ -170,9 +264,15 @@ class ShutdownReturnFlanke {
 
     // 5: ab hier gab es schon eine gueltige Beobachtung -- vorher haelt den
     // Zustand VOR dieser Aktualisierung fest, fuer die Flankenerkennung in
-    // Regel 10.
+    // Regel 10. stand_ ist der entprellte Zustand: WAHR erst mit Bestaetigung
+    // oder bei laufendem Countdown (siehe Regel 4), eine unbestaetigte wahre
+    // Beobachtung ohne Countdown laesst ihn, wie er war.
     const Stand vorher = stand_;
-    stand_ = bedingung ? Stand::WAHR : Stand::FALSCH;
+    if (!bedingung) {
+      stand_ = Stand::FALSCH;
+    } else if (bestaetigt || laeuft) {
+      stand_ = Stand::WAHR;
+    }
 
     // 6: Bedingung frisch falsch und kein Countdown -- neu scharf (D-08).
     if (!bedingung && !laeuft) {
@@ -197,6 +297,11 @@ class ShutdownReturnFlanke {
 
     // 9: nicht scharf (bereits ausgeloest, noch nicht neu scharf geworden).
     if (!scharf_) {
+      return ShutdownReturnAusloeser::KEINER;
+    }
+
+    // 9a: Bedingung wahr, aber noch nicht bestaetigt (Regel 3a) -- warten.
+    if (!bestaetigt) {
       return ShutdownReturnAusloeser::KEINER;
     }
 
@@ -242,6 +347,8 @@ class ShutdownReturnFlanke {
   bool scharf() const { return scharf_; }
   bool ausstehend() const { return ausstehend_; }
   uint8_t versuche() const { return versuche_; }
+  // Gueltige wahre Beobachtungen in Folge (Regel 3a), fuer die Logzeile des Aufrufers.
+  uint8_t wahr_in_folge() const { return wahr_in_folge_; }
 
  private:
   enum class Stand : uint8_t { UNBEKANNT, FALSCH, WAHR };
@@ -251,6 +358,7 @@ class ShutdownReturnFlanke {
   bool ausstehend_{false};
   bool wiederholung_offen_{false};
   uint8_t versuche_{0};
+  uint8_t wahr_in_folge_{0};
   bool trigger_on_boot_{true};
   ShutdownReturnAusloeser letzter_ausloeser_{ShutdownReturnAusloeser::KEINER};
 };

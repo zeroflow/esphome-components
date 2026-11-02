@@ -468,6 +468,17 @@ bool EatonProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
   // Eaton devices primarily use Feature Reports (0x03) - based on NUT debug logs
   ret = parent_->hid_get_report(HID_REPORT_TYPE_FEATURE, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
   if (ret == ESP_OK && buffer_len > 0) {
+    if (!antwort_annehmen_(HID_REPORT_TYPE_FEATURE, report_id, buffer, buffer_len)) {
+      // Bewusst kein Rueckfall auf den Input-Report: das Geraet hat geantwortet, nur
+      // eben mit einem fremden Rahmen -- es ist gerade durcheinander, nicht stumm. Ein
+      // sofort nachgeschobener Input-Abruf bekaeme womoeglich ebenfalls Fremdes, und
+      // weil fuer Input meist noch keine Laenge gelernt ist, wuerde er sie mit genau
+      // diesem Fremden anlernen. Der Report faellt fuer diesen Zyklus aus; ist es 0x01,
+      // gilt der Zyklus als gescheitert und die letzten guten Daten bleiben stehen
+      // (read_ups_data()). Erholungsstufe 1 kommt erst nach drei Intervallen ohne
+      // Erfolg (STAGE1_TRIGGER_INTERVALS) -- ein einzelner Ausfall eskaliert nicht.
+      return false;
+    }
     report.report_id = report_id;
     report.data.assign(buffer, buffer + buffer_len);
     ESP_LOGD(EATON_TAG, "READ SUCCESS: Report 0x%02X (%zu bytes)", report_id, buffer_len);
@@ -487,6 +498,9 @@ bool EatonProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
   buffer_len = sizeof(buffer);
   ret = parent_->hid_get_report(HID_REPORT_TYPE_INPUT, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
   if (ret == ESP_OK && buffer_len > 0) {
+    if (!antwort_annehmen_(HID_REPORT_TYPE_INPUT, report_id, buffer, buffer_len)) {
+      return false;
+    }
     report.report_id = report_id;
     report.data.assign(buffer, buffer + buffer_len);
     ESP_LOGD(EATON_TAG, "READ SUCCESS (Input): Report 0x%02X (%zu bytes)", report_id, buffer_len);
@@ -496,6 +510,34 @@ bool EatonProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
   // Log the specific error for Input Report
   ESP_LOGD(EATON_TAG, "Input Report 0x%02X failed: %s", report_id, esp_err_to_name(ret));
   ESP_LOGV(EATON_TAG, "Failed to read report 0x%02X: %s", report_id, esp_err_to_name(ret));
+  return false;
+}
+
+// Strukturelle Pruefung einer GET_REPORT-Antwort (hid_antwort.h, Anlass:
+// .planning/debug/shutdown-return-fehlausloesung.md). Ein verworfener Rahmen wird mit
+// vollem Hexdump geloggt -- beim Vorfall vom 2026-10-21 fehlte genau das: Byte 0 des
+// fremden Rahmens stand in keiner Logzeile, und woher er kam, liess sich deshalb nur
+// eingrenzen, nicht belegen.
+bool EatonProtocol::antwort_annehmen_(uint8_t report_type, uint8_t report_id, const uint8_t *daten,
+                                      size_t laenge) {
+  const HidAntwortBefund befund = antwort_pruefung_.pruefe(report_type, report_id, daten, laenge);
+  const char *typ = report_type == HID_REPORT_TYPE_FEATURE ? "Feature" : "Input";
+
+  if (hid_antwort_angenommen(befund)) {
+    if (befund == HidAntwortBefund::GELERNT) {
+      ESP_LOGD(EATON_TAG, "%s-Report 0x%02X: Laenge %zu Byte gelernt", typ, report_id, laenge);
+    } else if (befund == HidAntwortBefund::UMGELERNT) {
+      ESP_LOGW(EATON_TAG, "%s-Report 0x%02X: Laenge auf %zu Byte umgelernt (%u-mal in Folge abweichend)", typ,
+               report_id, laenge, static_cast<unsigned>(hid_antwort_vorgaben::UMLERNEN_NACH));
+    }
+    return true;
+  }
+
+  char hex[limits::MAX_HID_REPORT_SIZE * 3];
+  format_hex_pretty_to(hex, daten, std::min(laenge, static_cast<size_t>(limits::MAX_HID_REPORT_SIZE)));
+  ESP_LOGW(EATON_TAG, "%s-Report 0x%02X: Antwort verworfen (%s) -- %zu Byte, gelernt %u Byte [%s]", typ, report_id,
+           hid_antwort_befund_marke(befund), laenge,
+           static_cast<unsigned>(antwort_pruefung_.gelernte_laenge(report_type, report_id)), hex);
   return false;
 }
 
@@ -665,6 +707,16 @@ bool EatonProtocol::parse_present_status_report(const HidReport &report, UpsData
 
   bool overload           = report.data[2] != 0;
   bool shutdown_imminent  = report.data[3] != 0;
+
+  // Rohbits fuer die Plausibilitaetspruefung der shutdown_return-Automatik
+  // (data_power.h, PresentStatusBits). Aus den zusammengesetzten Feldern unten liessen
+  // sie sich nicht mehr zuruecklesen: battery.status "Charging - Shutdown Imminent"
+  // ist fuer is_charging() schon nicht mehr "Charging".
+  data.power.present_status.gelesen = true;
+  data.power.present_status.ac_present = ac_present;
+  data.power.present_status.charging = charging;
+  data.power.present_status.below_remaining_capacity_limit = below_capacity;
+  data.power.present_status.overload = overload;
 
   // Update power status based on AC presence (as described in MGE-SHUT documentation)
   if (ac_present) {

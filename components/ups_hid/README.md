@@ -199,6 +199,22 @@ ups_hid:
     trigger_on_boot: true  # Liegt die Bedingung schon beim Boot an, dennoch ausloesen (Vorgabe an, D-07)
 ```
 
+**Schutz vor Fehlausloesung** (seit der Fehlausloesung vom 2026-10-21: ein einzelner fremder
+Statusrahmen der USV fuehrte zu einem Power-Cycle bei anliegendem Netz). Drei Schichten:
+
+1. *Antwortpruefung* (`hid_antwort.h`, im Eaton-Protokoll): jeder GET_REPORT-Rahmen muss in
+   Byte 0 die angefragte Report-ID tragen und so lang sein wie die fuer (Typ, ID) gelernte
+   Laenge. Umgelernt wird erst nach drei gleichen Abweichungen in Folge. Ein verworfener Rahmen
+   wird mit Hexdump geloggt (`Antwort verworfen`) und faellt fuer diesen Zyklus aus — ist es
+   0x01, bleiben die letzten guten Daten stehen.
+2. *Entprellung*: die Automatik loest erst aus, wenn "auf Batterie UND LB" in **zwei**
+   aufeinanderfolgenden gueltigen Lesezyklen anliegt (auch beim Boot). Kostet eine echte
+   Ausloesung ein Poll-Intervall.
+3. *Plausibilitaet*: eine wahre Bedingung wird nicht gewertet, wenn der Statusrahmen sich selbst
+   oder den uebrigen Reports desselben Zyklus widerspricht — Charging ohne ACPresent,
+   BelowRemainingCapacityLimit bei Ladung mehr als 5 Punkte ueber der Grenze, Overload bei unter
+   50 % Last. Logzeile `unplausibel, nicht gewertet`.
+
 Nur Protokolle mit echtem Countdown-Readback ohne Vorgabe-Ersatz unterstuetzen
 `shutdown_return`/`cancel`, die Automatik und die neuen Diagnose-Entities darunter
 (`supports_shutdown_return()`, P-03) — heute ausschliesslich **Eaton**. Bei APC/CyberPower/

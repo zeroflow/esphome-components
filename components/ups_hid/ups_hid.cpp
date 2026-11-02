@@ -3337,11 +3337,25 @@ void UpsHidComponent::evaluate_shutdown_return_trigger_() {
 
   int16_t delay_shutdown;
   bool delay_shutdown_valid;
+  // Plausibilitaetszeugen aus demselben Lesezyklus (Fehlausloesung 2026-10-21,
+  // .planning/debug/shutdown-return-fehlausloesung.md): die Rohbits des Statusreports
+  // gegen Ladung, Abschaltgrenze und Last aus den uebrigen Reports.
+  ShutdownReturnZeugen zeugen{};
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
     delay_shutdown = ups_data_.config.delay_shutdown;
     delay_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+    const PresentStatusBits &bits = ups_data_.power.present_status;
+    zeugen.status_bits_gelesen = bits.gelesen;
+    zeugen.ac_present = bits.ac_present;
+    zeugen.charging = bits.charging;
+    zeugen.below_remaining_capacity_limit = bits.below_remaining_capacity_limit;
+    zeugen.overload = bits.overload;
+    zeugen.ladung_prozent = ups_data_.battery.level;
+    zeugen.ladegrenze_prozent = ups_data_.battery.charge_low;
+    zeugen.last_prozent = ups_data_.power.load_percent;
   }
+  const char *widerspruch = shutdown_return_widerspruch(zeugen);
 
   ShutdownReturnBeobachtung b{};
   b.frisch = frisch;
@@ -3350,9 +3364,24 @@ void UpsHidComponent::evaluate_shutdown_return_trigger_() {
   b.low_battery = lb;
   b.countdown_shutdown_s =
       delay_shutdown_valid ? static_cast<int32_t>(delay_shutdown) : shutdown_return_vorgaben::KEIN_COUNTDOWN;
+  b.plausibel = widerspruch == nullptr;
 
   const ShutdownReturnAusloeser ausloeser = shutdown_return_flanke_.bewerte(b);
   if (ausloeser == ShutdownReturnAusloeser::KEINER) {
+    const bool bedingung = auf_batterie && lb;
+    if (bedingung && frisch && delay_shutdown_valid && widerspruch != nullptr) {
+      // Wie eine veraltete Beobachtung behandelt: weder wahr noch falsch.
+      ESP_LOGW(TAG,
+               "shutdown_return: Beobachtung \"auf Batterie, LB\" unplausibel, nicht gewertet -- %s "
+               "(Ladung %.0f %%, Grenze %.0f %%, Last %.0f %%)",
+               widerspruch, zeugen.ladung_prozent, zeugen.ladegrenze_prozent, zeugen.last_prozent);
+    } else if (bedingung && widerspruch == nullptr && shutdown_return_flanke_.wahr_in_folge() == 1 &&
+               shutdown_return_flanke_.scharf()) {
+      ESP_LOGW(TAG,
+               "shutdown_return: \"auf Batterie, LB\" erstmals gesehen -- Ausloesung erst nach Bestaetigung "
+               "im naechsten Lesezyklus (1/%u)",
+               static_cast<unsigned>(shutdown_return_vorgaben::BESTAETIGUNGEN));
+    }
     return;
   }
 

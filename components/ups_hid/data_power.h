@@ -7,6 +7,21 @@
 namespace esphome {
 namespace ups_hid {
 
+// Rohbits aus UPS.PowerSummary.PresentStatus, so wie das Protokoll sie im aktuellen
+// Lesezyklus gelesen hat. Einziger Zweck: Plausibilitaetszeugen fuer die
+// shutdown_return-Automatik (shutdown_return_widerspruch() in shutdown_return.h). Die
+// abgeleiteten Felder (power.status, battery.status, low_battery_flag) verlieren beim
+// Zusammensetzen genau die Information, die einen widerspruechlichen Rahmen verraet --
+// etwa Charging ohne ACPresent. gelesen == false heisst: das Protokoll fuehrt diese Bits
+// nicht (heute alle ausser Eaton), dann gibt es aus ihnen keine Pruefung.
+struct PresentStatusBits {
+  bool gelesen{false};
+  bool ac_present{false};
+  bool charging{false};
+  bool below_remaining_capacity_limit{false};
+  bool overload{false};
+};
+
 struct PowerData {
   // Input power metrics
   float input_voltage{NAN};            // Current input voltage (V)
@@ -28,7 +43,8 @@ struct PowerData {
   
   // Power status information
   std::string status{};                // Power status text (Online, On Battery, etc.)
-  
+  PresentStatusBits present_status{};  // Rohbits fuer Plausibilitaetspruefungen, siehe oben
+
   // Power quality indicators
   bool input_voltage_valid() const {
     return !std::isnan(input_voltage) && input_voltage > 50.0f && input_voltage < 300.0f;
