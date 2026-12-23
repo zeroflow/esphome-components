@@ -19,6 +19,35 @@ struct ConfigData {
   // true, sobald der jeweilige Report tatsaechlich erfolgreich gelesen wurde.
   bool delay_shutdown_valid{false};
   bool delay_start_valid{false};
+
+  // CR-01: Reisst das Loop-Zeitbudget einen sonst erfolgreichen Zyklus vor 0x09/0x0A ab,
+  // gilt der zuletzt gelesene Wert weiter -- sonst fiele FSD mitten im Countdown weg und
+  // die Abbruchsperre (P-07) griffe nicht. Hoechstens COUNTDOWN_UEBERNAHME_MAX Zyklen in
+  // Folge (wie ups_data_fresh(): drei verpasste Zyklen sind ein Ausfall), danach wieder
+  // unbekannt. Die Zaehler stehen auf 0, wenn der Wert in diesem Zyklus gelesen wurde.
+  static constexpr uint8_t COUNTDOWN_UEBERNAHME_MAX = 3;
+  uint8_t delay_shutdown_uebernahmen{0};
+  uint8_t delay_start_uebernahmen{0};
+
+  // Fuer Schreibentscheidungen: ein uebernommener Wert genuegt dort nicht.
+  bool delay_shutdown_frisch_gelesen() const { return delay_shutdown_valid && delay_shutdown_uebernahmen == 0; }
+
+  // Ergaenzt nur, was in diesem Zyklus nicht gelesen wurde. Ohne gueltigen Vorwert
+  // passiert nichts -- APC/CyberPower setzen die Marken nie und bleiben unberuehrt.
+  void uebernimm_countdown(const ConfigData &vorher) {
+    if (!delay_shutdown_valid && vorher.delay_shutdown_valid &&
+        vorher.delay_shutdown_uebernahmen < COUNTDOWN_UEBERNAHME_MAX) {
+      delay_shutdown = vorher.delay_shutdown;
+      delay_shutdown_valid = true;
+      delay_shutdown_uebernahmen = vorher.delay_shutdown_uebernahmen + 1;
+    }
+    if (!delay_start_valid && vorher.delay_start_valid &&
+        vorher.delay_start_uebernahmen < COUNTDOWN_UEBERNAHME_MAX) {
+      delay_start = vorher.delay_start;
+      delay_start_valid = true;
+      delay_start_uebernahmen = vorher.delay_start_uebernahmen + 1;
+    }
+  }
   
   // Beeper configuration
   std::string beeper_status{};         // Current beeper status

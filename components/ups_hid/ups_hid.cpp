@@ -2265,6 +2265,8 @@ bool UpsHidComponent::read_ups_data() {
   if (success) {
     // Nur bei Erfolg uebernehmen -- das ist der Kern dieser Aenderung.
     std::lock_guard<std::mutex> lock(data_mutex_);
+    // CR-01: ein vom Zeitbudget uebersprungenes 0x09/0x0A loescht den Countdown nicht.
+    fresh_data.config.uebernimm_countdown(ups_data_.config);
     ups_data_ = fresh_data;
     ESP_LOGV(TAG, "Successfully read UPS data");
   } else {
@@ -3043,7 +3045,8 @@ bool UpsHidComponent::shutdown_return(ShutdownReturnAusloeser ausloeser) {
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
     readback_delay_shutdown = ups_data_.config.delay_shutdown;
-    readback_delay_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+    // Schreiben nur auf einen in diesem Zyklus gelesenen Wert hin (CR-01).
+    readback_delay_shutdown_valid = ups_data_.config.delay_shutdown_frisch_gelesen();
   }
 
   if (!readback_delay_shutdown_valid) {
@@ -3307,10 +3310,12 @@ void UpsHidComponent::shutdown_return_readback_(const char *anlass) {
     if (shutdown_valid) {
       ups_data_.config.delay_shutdown = static_cast<int16_t>(shutdown_s);
       ups_data_.config.delay_shutdown_valid = true;
+      ups_data_.config.delay_shutdown_uebernahmen = 0;
     }
     if (start_valid) {
       ups_data_.config.delay_start = static_cast<int16_t>(start_s);
       ups_data_.config.delay_start_valid = true;
+      ups_data_.config.delay_start_uebernahmen = 0;
     }
     shutdown_clamped = ups_data_.config.delay_shutdown;
     start_clamped = ups_data_.config.delay_start;
@@ -3344,7 +3349,8 @@ void UpsHidComponent::evaluate_shutdown_return_trigger_() {
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
     delay_shutdown = ups_data_.config.delay_shutdown;
-    delay_shutdown_valid = ups_data_.config.delay_shutdown_valid;
+    // Ein uebernommener Wert (CR-01) ist keine Beobachtung: weder wahr noch falsch.
+    delay_shutdown_valid = ups_data_.config.delay_shutdown_frisch_gelesen();
     const PresentStatusBits &bits = ups_data_.power.present_status;
     zeugen.status_bits_gelesen = bits.gelesen;
     zeugen.ac_present = bits.ac_present;
